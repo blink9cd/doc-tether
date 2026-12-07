@@ -79,7 +79,7 @@ class UnreadableMarkdownTests(_TreeCase):
 
     def test_a_byte_order_mark_does_not_hide_the_first_fence(self) -> None:
         md = self.root / "bom.md"
-        md.write_bytes("﻿```bash\necho hi\n```\n".encode())
+        md.write_bytes("\ufeff```bash\necho hi\n```\n".encode())
         seen: list[int] = []
 
         def fake(_exe: str, paths: Sequence[Path], _timeout: float) -> tuple[int, str]:

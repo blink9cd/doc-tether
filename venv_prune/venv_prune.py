@@ -46,6 +46,7 @@ for code nobody checked. ``Path.is_file`` already collapses those OSError cases 
 
 from __future__ import annotations
 
+from itertools import takewhile
 from pathlib import Path
 
 # PEP 405's marker file. A directory holding one is a virtual environment root: this
@@ -75,11 +76,13 @@ def is_under_virtualenv(path: Path, root: Path) -> bool:
     *root* is exclusive and bounds the search: a marker on *root* itself is ignored,
     because the caller deliberately chose to scan it and one stray file must not blank
     the entire run. Stopping there also keeps the walk from escaping upward into
-    directories the caller never asked about.
+    directories the caller never asked about, so a *path* not strictly below *root* is
+    never under a virtualenv: nothing at or above *root* is examined.
+
+    Membership is lexical: *path* and *root* must be spelled alike (both resolved, or
+    both unresolved; both absolute, or both relative), otherwise the answer is False.
     """
-    for parent in path.parents:
-        if parent == root:
-            return False
-        if is_virtualenv(parent):
-            return True
-    return False
+    if root not in path.parents:
+        return False
+    below_root = takewhile(lambda parent: parent != root, path.parents)
+    return any(is_virtualenv(parent) for parent in below_root)

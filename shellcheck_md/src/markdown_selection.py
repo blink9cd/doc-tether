@@ -6,9 +6,9 @@ tool folder may import it. The name is specific rather than a bare ``selection.p
 for the reason ``fence_findings`` gives: a tool's ``src/`` goes on ``sys.path``
 as a directory, so a generic module name would collide in a process importing two tools.
 
-Two inputs reach a run. ``--root`` discovers files by glob, pruning caches, VCS trees and
-virtualenvs. Files named on the command line, as a pre-commit hook passes its staged files,
-are taken as named. Both answer to the same two exclude sources: ``--exclude`` and the
+Two inputs reach a run. ``--root`` discovers files by glob, pruning caches, VCS trees,
+virtualenvs, and other checkouts below the root. Files named on the command line, as a
+pre-commit hook passes its staged files, are taken as named. Both answer to the same two exclude sources: ``--exclude`` and the
 ``[tool.shellcheck_md] exclude`` list in the nearest ``pyproject.toml`` holding that table,
 for each file. It also finds the ShellCheck rc file nearest each Markdown file, which the
 run copies beside the scripts lifted from it.
@@ -16,9 +16,9 @@ run copies beside the scripts lifted from it.
 Entry point assumptions
 -----------------------
 Reached through the ``sys.path`` insert in ``shellcheck_md``, which also puts ``venv_prune``
-on the path before this module is imported. Reads the filesystem, pyproject files and the
-Markdown files themselves (:func:`read_shell_blocks`); starts no process and writes no
-stream.
+and ``nested_checkout`` on the path before this module is imported. Reads the filesystem,
+pyproject files, and the Markdown files themselves (:func:`read_shell_blocks`); starts no
+process and writes no stream.
 """
 
 from __future__ import annotations
@@ -27,6 +27,7 @@ import tomllib
 from collections.abc import Sequence
 from pathlib import Path
 
+import nested_checkout
 import venv_prune
 from fence_findings import ShellBlock, extract_blocks
 
@@ -125,10 +126,11 @@ def discover_markdown_files(
 
     A match that is not a regular file (a directory named ``notes.md``) is skipped, as
     is a file under a default-pruned directory (node_modules / caches / VCS), under a
-    virtualenv, or under any *excludes* path. The virtualenv test is by the PEP 405
-    marker rather than by name, and has to ask about the whole ancestor chain: this tool
-    globs and then filters, so it has no directory-prune step at which to stop
-    descending.
+    virtualenv, under another checkout below *root* (a session worktree, told by its
+    ``.git`` entry; *root* itself is never judged one), or under any *excludes* path.
+    The virtualenv test is by the PEP 405 marker rather than by name, and both it and
+    the checkout test ask about the whole ancestor chain: this tool globs and then
+    filters, so it has no directory-prune step at which to stop descending.
     """
     return sorted(
         path
@@ -136,6 +138,7 @@ def discover_markdown_files(
         if path.is_file()
         and not _under_pruned_dir(path, root)
         and not venv_prune.is_under_virtualenv(path, root)
+        and not nested_checkout.is_under_nested_checkout(path, root)
         and not should_exclude(path, excludes)
     )
 

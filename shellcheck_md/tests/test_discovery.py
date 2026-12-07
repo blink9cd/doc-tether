@@ -305,3 +305,36 @@ class VenvPruneTest(unittest.TestCase):
             )
             found = sut.discover_markdown_files(root, "**/*.md", [])
         self.assertEqual([p.name for p in found], ["keep.md"])
+
+
+class NestedCheckoutPruneTest(unittest.TestCase):
+    """Another checkout below --root is skipped; --root itself never is.
+
+    A session worktree sits inside the primary checkout at ``.claude/worktrees/<name>``
+    with a ``.git`` FILE at its top. Linted from the primary's root, its Markdown would be
+    lifted as this tree's own (toolkit 171). This gate globs and then filters, so the
+    check is the ancestor form.
+    """
+
+    def test_a_nested_worktree_is_not_walked_but_its_sibling_is(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            worktree = root / ".claude" / "worktrees" / "x"
+            worktree.mkdir(parents=True)
+            (worktree / ".git").write_text("gitdir: x\n", encoding="utf-8", newline="")
+            (worktree / "theirs.md").write_text("# t\n", encoding="utf-8", newline="")
+            (root / "sibling").mkdir()
+            ours = root / "sibling" / "ours.md"
+            ours.write_text("# o\n", encoding="utf-8", newline="")
+            found = sut.discover_markdown_files(root, "**/*.md", [])
+            self.assertEqual(found, [ours])
+
+    def test_a_walk_rooted_at_a_checkout_still_walks_it(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / ".git").write_text("gitdir: x\n", encoding="utf-8", newline="")
+            (root / "docs").mkdir()
+            ours = root / "docs" / "ours.md"
+            ours.write_text("# o\n", encoding="utf-8", newline="")
+            found = sut.discover_markdown_files(root, "**/*.md", [])
+            self.assertEqual(found, [ours])

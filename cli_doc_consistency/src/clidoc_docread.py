@@ -88,6 +88,7 @@ def _rendered_default(entry: str) -> str | None:
     return tail[:-1].strip()
 
 
+# fuzz-target
 def parse_help_defaults(help_text: str) -> dict[str, str]:
     """Map each option to the ``(default: X)`` value argparse rendered for it.
 
@@ -394,6 +395,7 @@ def _help_block_table(
     return MdArgTable(options=options, has_default_column=bool(defaults))
 
 
+# fuzz-target
 def parse_md_help_blocks(
     md_text: str, group_titles: Iterable[str] = ()
 ) -> list[MdArgTable]:

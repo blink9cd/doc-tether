@@ -34,17 +34,20 @@ sys.path.insert(0, str(_HERE))
 # Restated, not derived: a floor computed from discovery would compare discovery against
 # itself and pass for an empty suite, which is the defect this guard exists to catch.
 _MIN_TESTS_BY_FILE: dict[str, int] = {
-    "test_cli_ast.py": 36,
+    "test_cli_ast.py": 47,
     "test_cli_contract.py": 21,
-    "test_discovery.py": 13,
-    "test_floor.py": 20,
+    "test_discovery.py": 24,
+    "test_floor.py": 22,
     "test_help_blocks.py": 32,
     "test_hostile_input.py": 10,
-    "test_live_boundaries.py": 7,
+    "test_live_boundaries.py": 9,
     "test_md_parsing.py": 29,
     "test_mirror.py": 23,
+    "test_properties.py": 4,
+    "test_register_follow.py": 17,
     "test_robustness.py": 19,
     "test_switches.py": 17,
+    "test_temp_hygiene.py": 1,
 }
 # This module's own tests: the guards below, which are the only reason the file exists.
 # Kept apart from the grouped floors rather than summed into one total. A combined number

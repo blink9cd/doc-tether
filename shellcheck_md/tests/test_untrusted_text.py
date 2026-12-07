@@ -22,7 +22,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import shellcheck_md as sut  # noqa: E402 - import follows the sys.path bootstrap above
 
-_HOSTILE = "\x1b[31m‮"
+_HOSTILE = "\x1b[31m\u202e"
 _SPELLED = "\\x1b[31m\\u202e"
 _BLOCK = "```bash\necho hi\n```\n"
 
@@ -45,7 +45,7 @@ def _run(argv: list[str], seam: object = None) -> tuple[int, str, str]:
 def _assert_no_raw_controls(case: unittest.TestCase, text: str) -> None:
     """Neither the escape character nor the override may survive into *text*."""
     case.assertNotIn("\x1b", text)
-    case.assertNotIn("‮", text)
+    case.assertNotIn("\u202e", text)
 
 
 class ReportTests(unittest.TestCase):
@@ -103,7 +103,7 @@ class ErrorPathTests(unittest.TestCase):
 
     def test_an_unreadable_files_name_is_spelled_out(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            md = Path(tmp) / "bad‮.md"
+            md = Path(tmp) / "bad\u202e.md"
             md.write_bytes(b"\xff\xfe not utf-8")
             code, _out, err = _run(["--files", str(md)])
         self.assertEqual(code, 2)

@@ -2,6 +2,51 @@
 
 Notable changes to this project, newest first.
 
+## 0.4.0 - 2026-12-07
+
+### Added
+
+- `shellcheck_md` now runs `SL004` on every fenced shell block, flagging bare `mktemp`
+  calls that omit a template (which ignore `TMPDIR` on macOS). `shell_lint` and
+  `vcs_ignored` ship alongside the tools to provide the shared detector and VCS-ignore
+  discovery.
+- `shellcheck_md` now bounds each ShellCheck process tree to 2 GiB of resident memory on
+  macOS and Linux, exiting `2` rather than letting a pathological fence exhaust memory.
+- `cli_doc_consistency` now resolves parser classes to their bases within the module and
+  across imported sibling modules (up to four hops), and follows calls that pass a parser,
+  subparser, or argument-group handle to module-level helpers in other modules
+  (transitively up to eight calls).
+- `bounded_run` adds `memory_limit=` process-tree memory bounds on macOS and Linux, and
+  `stream_bounded` for streaming child output under the same tree-kill and memory bounds.
+- `nested_checkout` ships as a shared library so folder walks prune nested `.git`
+  checkouts (such as worktrees and submodules) below their root.
+
+### Changed
+
+- `cli_doc_consistency` caches per-module AST facts instead of full syntax trees during
+  discovery.
+- Property test suites now use a deterministic Hypothesis profile (`deterministic`) for
+  reproducible runs.
+
+### Fixed
+
+- `pyproject_config` converts malformed, deeply nested, or NUL-containing `pyproject.toml`
+  inputs into `ConfigError` instead of uncaught exceptions, and reports unresolvable
+  entries by 1-based position rather than echoing raw values.
+- `bounded_run` rejects non-finite or non-positive timeouts before spawning, fails the
+  memory watch closed when the child process tree cannot be read, and fixes stream
+  teardown and deadline-kill races.
+- `venv_prune`'s `is_under_virtualenv` returns `False` for paths outside the given root.
+- `vcs_ignored` drops ignored symlinks before resolving paths so an ignored symlink cannot
+  exclude a tracked directory it points to.
+
+### Documentation
+
+- Updated `README.md` with the current `shellcheck_md` sample output (including `SL004`)
+  and `cli_doc_consistency`'s cross-module helper following rules.
+- Cleaned companion docs and comments across the vendored tools and libraries for
+  standalone readers.
+
 ## 0.3.2 - 2026-11-10
 
 ### Changed

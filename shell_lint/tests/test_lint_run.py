@@ -1,0 +1,128 @@
+"""Grouped suite: invoking shellcheck and reading what it says.
+
+The seam between this tool and its backend: what `lint_paths` sends, how a gcc-format line
+becomes a Finding (and how a non-matching line is discarded), and the per-call wall-clock
+bound whose expiry is a could-not-run rather than a clean result.
+"""
+
+from __future__ import annotations
+
+import io
+import subprocess
+import sys
+import tempfile
+import unittest
+from contextlib import redirect_stderr, redirect_stdout
+from pathlib import Path
+from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+import shell_lint  # noqa: E402 - import follows the sys.path bootstrap above
+
+
+class TestLintPaths(unittest.TestCase):
+    """lint_paths runs shellcheck over paths and parses findings; [] skips the call."""
+
+    def test_empty_paths_skips_shellcheck(self) -> None:
+        with mock.patch.object(shell_lint, "_run_shellcheck") as fake:
+            self.assertEqual(shell_lint.lint_paths([]), [])
+            fake.assert_not_called()
+
+    def test_parses_findings_and_drops_noise(self) -> None:
+        output = (
+            "a.sh:1:1: warning: msg one [SC2086]\n"
+            "some noise line\n"
+            "a.sh:2:3: error: msg two [SC1009]\n"
+        )
+        with mock.patch.object(
+            shell_lint, "_run_shellcheck", return_value=output
+        ) as fake:
+            findings = shell_lint.lint_paths([Path("a.sh")], shellcheck="shellcheck")
+        self.assertEqual([f.code for f in findings], ["SC2086", "SC1009"])
+        fake.assert_called_once()
+
+
+class TestParseShellcheckLine(unittest.TestCase):
+    """parse_shellcheck_line turns a gcc-format line into a Finding, else None."""
+
+    def test_valid_line(self) -> None:
+        line = "foo.sh:3:5: warning: Quote this to prevent word splitting. [SC2086]"
+        finding = shell_lint.parse_shellcheck_line(line)
+        assert finding is not None
+        self.assertEqual(finding.path, "foo.sh")
+        self.assertEqual(finding.line, 3)
+        self.assertEqual(finding.column, 5)
+        self.assertEqual(finding.severity, "warning")
+        self.assertEqual(finding.code, "SC2086")
+        self.assertEqual(finding.message, "Quote this to prevent word splitting.")
+
+    def test_windows_path_preserved(self) -> None:
+        line = r"C:\scripts\foo.sh:1:1: error: Bad syntax. [SC1009]"
+        finding = shell_lint.parse_shellcheck_line(line)
+        assert finding is not None
+        self.assertEqual(finding.path, r"C:\scripts\foo.sh")
+
+    def test_non_matching_lines(self) -> None:
+        self.assertIsNone(shell_lint.parse_shellcheck_line(""))
+        self.assertIsNone(shell_lint.parse_shellcheck_line("In foo.sh line 3:"))
+
+
+class TestTimeoutBound(unittest.TestCase):
+    """The shellcheck call must be bounded, and firing must be exit 2, not clean."""
+
+    def _make_script(self, tmp: str) -> Path:
+        path = Path(tmp) / "s.sh"
+        path.write_text(
+            "#!/usr/bin/env bash\necho hi\n", encoding="utf-8", newline="\n"
+        )
+        return path
+
+    def _run(self, argv: list[str]) -> tuple[int, str, str]:
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            code = shell_lint.main(argv)
+        return code, out.getvalue(), err.getvalue()
+
+    def test_default_bound_reaches_the_seam(self) -> None:
+        with mock.patch.object(shell_lint, "_run_shellcheck", return_value="") as fake:
+            shell_lint.lint_paths([Path("a.sh")])
+        self.assertEqual(fake.call_args.args[2], shell_lint.DEFAULT_TIMEOUT_SECONDS)
+
+    def test_explicit_bound_reaches_the_seam(self) -> None:
+        with mock.patch.object(shell_lint, "_run_shellcheck", return_value="") as fake:
+            shell_lint.lint_paths([Path("a.sh")], timeout=4.5)
+        self.assertEqual(fake.call_args.args[2], 4.5)
+
+    def test_timeout_is_could_not_run_not_a_clean_pass(self) -> None:
+        """Exit 0 here would claim shellcheck found nothing; it never finished."""
+        with tempfile.TemporaryDirectory() as tmp:
+            path = self._make_script(tmp)
+            with mock.patch.object(
+                shell_lint,
+                "_run_shellcheck",
+                side_effect=subprocess.TimeoutExpired(cmd="shellcheck", timeout=1.0),
+            ):
+                code, out, err = self._run(["--path", str(path)])
+        self.assertEqual(code, 2)  # the could-not-run channel, same as a missing binary
+        self.assertIn("ERROR:", err)
+        self.assertIn("could-not-run", err)
+        self.assertEqual(out, "")  # no findings report implying a verdict was reached
+
+    def test_cli_bound_reaches_the_seam(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = self._make_script(tmp)
+            with mock.patch.object(
+                shell_lint, "_run_shellcheck", return_value=""
+            ) as fake:
+                code, _, _ = self._run(
+                    ["--path", str(path), "--timeout-seconds", "17.5"]
+                )
+        self.assertEqual(code, 0)
+        self.assertEqual(fake.call_args.args[2], 17.5)
+
+    def test_timeout_option_is_documented_in_help(self) -> None:
+        text = " ".join(shell_lint.build_parser().format_help().split())
+        self.assertIn("--timeout-seconds", text)
+        # Rendered from the live default= by the formatter, never hardcoded in help=.
+        self.assertIn(f"default: {shell_lint.DEFAULT_TIMEOUT_SECONDS}", text)

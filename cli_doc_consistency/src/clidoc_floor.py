@@ -11,9 +11,9 @@ epilog, and the companion ``.md``), each of which a human wrote and any of which
 stale independently, which is why every stale location is reported rather than just the
 first.
 
-Reading the epilog needs the parser construction found in the AST, so the two
-``ArgumentParser``-shaped predicates sit here rather than in ``clidoc_astcli``: their only
-consumer is the epilog walk, and a closed cluster settles into the module that owns it.
+Reading the epilog needs the parser construction found in the AST. Which call builds the
+parser is decided by a predicate passed in, the one discovery used, so a parser class
+named otherwise has its epilog read exactly as ``argparse.ArgumentParser``'s is.
 
 Entry point assumptions
 -----------------------
@@ -29,7 +29,7 @@ import re
 from collections.abc import Sequence
 from pathlib import Path
 
-from clidoc_astcli import names_argument_parser
+from clidoc_astcli import ParserPredicate, names_argument_parser
 from clidoc_model import CHECK_C, SEVERITY_GATING, Claim, Finding
 
 
@@ -138,25 +138,35 @@ def _is_formatter_class(node: ast.ClassDef) -> bool:
     return False
 
 
-def _epilog_node(tree: ast.Module) -> ast.expr | None:
-    """The ``epilog=`` value node of the first ArgumentParser construction, or None."""
+def _epilog_node(
+    tree: ast.Module, is_parser: ParserPredicate = names_argument_parser
+) -> ast.expr | None:
+    """The ``epilog=`` value node of the first parser construction, or None.
+
+    A parser construction is a call *is_parser* accepts: the name rule by default, and
+    discovery's resolving predicate in a run, so a subclass found there is read here too.
+    """
     for node in ast.walk(tree):
-        if isinstance(node, ast.Call) and names_argument_parser(node.func):
+        if isinstance(node, ast.Call) and is_parser(node.func):
             for keyword in node.keywords:
                 if keyword.arg == "epilog":
                     return keyword.value
     return None
 
 
-def _epilog_text(tree: ast.Module) -> tuple[str, int] | None:
+def _epilog_text(
+    tree: ast.Module, is_parser: ParserPredicate
+) -> tuple[str, int] | None:
     """The ``(text, line)`` of a Constant-string ``epilog=``, or None."""
-    epilog = _epilog_node(tree)
+    epilog = _epilog_node(tree, is_parser)
     if isinstance(epilog, ast.Constant) and isinstance(epilog.value, str):
         return epilog.value, epilog.lineno
     return None
 
 
-def _floor_claim_texts(tree: ast.Module) -> list[tuple[str, int]]:
+def _floor_claim_texts(
+    tree: ast.Module, is_parser: ParserPredicate = names_argument_parser
+) -> list[tuple[str, int]]:
     """``(text, base-line)`` for each *canonical* floor-claim location.
 
     Only the module docstring, any help-formatter class docstring, and the
@@ -174,16 +184,18 @@ def _floor_claim_texts(tree: ast.Module) -> list[tuple[str, int]]:
             class_doc = _leading_docstring(node.body)
             if class_doc is not None:
                 texts.append(class_doc)
-    epilog = _epilog_text(tree)
+    epilog = _epilog_text(tree, is_parser)
     if epilog is not None:
         texts.append(epilog)
     return texts
 
 
-def stated_floors_in_tree(tree: ast.Module) -> list[Claim]:
+def stated_floors_in_tree(
+    tree: ast.Module, is_parser: ParserPredicate = names_argument_parser
+) -> list[Claim]:
     """Every ``3.x+`` floor claim in *tree*'s canonical floor-claim string literals."""
     claims: list[Claim] = []
-    for text, base_lineno in _floor_claim_texts(tree):
+    for text, base_lineno in _floor_claim_texts(tree, is_parser):
         claims.extend(_claims_in_text(text, base_lineno))
     return claims
 
@@ -217,13 +229,19 @@ def check_floor(
     py_path: Path,
     md_path: Path,
     md_text: str | None,
+    *,
+    is_parser: ParserPredicate = names_argument_parser,
 ) -> list[Finding]:
-    """Flag every stated floor (in the .py and its .md) below the import-implied one."""
+    """Flag every stated floor (in the .py and its .md) below the import-implied one.
+
+    *is_parser* says which call builds the parser whose epilog is read.
+    """
     hard, every = collect_imports(tree)
     implied = implied_floor(hard, every)
     if implied is None:
         return []
-    findings = _claim_findings(stated_floors_in_tree(tree), py_path, implied)
+    claims = stated_floors_in_tree(tree, is_parser)
+    findings = _claim_findings(claims, py_path, implied)
     if md_text is not None:
         findings.extend(_claim_findings(stated_floors(md_text), md_path, implied))
     return findings

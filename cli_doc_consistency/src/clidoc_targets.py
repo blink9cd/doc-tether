@@ -10,7 +10,9 @@ applies them alongside the built-in prunes. Splitting them would put the reader 
 
 What counts as a CLI is *not* decided here: the walk asks ``clidoc_astcli`` and keeps the
 files it says yes to. That one predicate is the whole difference between "this file is in
-scope" and "this file is a subject", and it belongs with the rest of the AST reading.
+scope" and "this file is a subject", and it belongs with the rest of the AST reading. The
+one part that lives here is finding, on disk, the module an import names, because a
+parser class built elsewhere is followed through it and the AST reader reads no files.
 
 ``read_config_excludes`` resolves the pyproject by walking up from the caller's *target*
 path, never from the process working directory, so the verdict is a function of what the
@@ -19,7 +21,8 @@ property lives in the ``start`` parameter, so it survives this module's location
 
 Entry point assumptions
 -----------------------
-Reads the filesystem (a directory walk and the config read) through injected seams, so
+Reads the filesystem (a directory walk, the config read, and the modules a parser class
+is resolved through) through injected seams, so
 tests never touch the real tree. No streams and no subprocesses. The two sibling
 libraries it needs are bootstrapped here rather than inherited from the parent's
 ``sys.path`` inserts, so importing this module on its own needs no import order.
@@ -35,20 +38,31 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
-from clidoc_astcli import is_cli_module
+from clidoc_astcli import (
+    ModuleFacts,
+    ModuleLoader,
+    ParserPredicate,
+    builds_a_parser,
+    is_cli_module,
+    module_facts,
+    names_argument_parser,
+    resolves_to_parser,
+)
+from clidoc_follow import followed_modules
 from clidoc_model import TargetError
 
 # venv_prune owns the name-independent virtualenv test (PEP 405's pyvenv.cfg marker).
 # _DEFAULT_EXCLUDE_DIRS below names only ".venv", so without it every third-party CLI
 # module under site-packages is checked for a companion doc. pyproject_config owns the one
 # nearest-pyproject [tool.<name>] read: the walk, the parse, the stop-the-gate rule for
-# config that cannot be trusted, and what a resolved entry means (a subtree). Both are
+# config that cannot be trusted, and what a resolved entry means (a subtree).
+# nested_checkout owns the "top of another checkout?" test, so a session worktree below
+# the walk root is never read as this tree's CLIs. All three are
 # sibling per-tool folders, resolved from this file's own location two levels up.
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent.parent / "venv_prune"))
-sys.path.insert(
-    0, str(Path(__file__).resolve().parent.parent.parent / "pyproject_config")
-)
+for _sibling in ("venv_prune", "pyproject_config", "nested_checkout"):
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent.parent / _sibling))
 
+import nested_checkout  # noqa: E402 - import follows the sys.path bootstrap above
 import pyproject_config  # noqa: E402 - import follows the sys.path bootstrap above
 import venv_prune  # noqa: E402 - import follows the sys.path bootstrap above
 
@@ -80,6 +94,9 @@ _MD_SUFFIX = ".md"
 
 
 _TEST_PREFIX = "test_"
+
+
+_SRC_DIR = "src"  # a tool's private-module folder, one of the places an import is found
 
 
 _CONFIG_TABLE = "cli_doc_consistency"  # the pyproject [tool.<name>] table read
@@ -226,6 +243,119 @@ def parse_source(path: Path, read_text: Callable[[Path], str]) -> ast.Module:
         raise TargetError(f"cannot parse {path}: {type(exc).__name__}: {exc}") from exc
 
 
+# --- Resolving a parser class through the imports -----------------------------
+#: Each module's facts by path, shared by every predicate built during one walk, so a
+#: helper imported by many tools is read once; None records a file that could not be
+#: read. Facts, not trees: a whole-tree walk holding every parsed module alive at once
+#: cost hundreds of megabytes, where the facts are each module's classes, imports, and
+#: call targets.
+FactsCache = dict[str, ModuleFacts | None]
+
+
+def _cached_facts(
+    path: Path,
+    read_text: Callable[[Path], str],
+    cache: FactsCache,
+    tree: ast.Module | None = None,
+) -> ModuleFacts | None:
+    """*path*'s facts, through *cache*; None when it cannot be read, decoded, or parsed.
+
+    *tree* is *path* already parsed, read in place of the file when its facts are new.
+    """
+    key = str(path)
+    if key not in cache:
+        try:
+            parsed = tree if tree is not None else ast.parse(read_text(path))
+        except _UNPARSEABLE:
+            cache[key] = None
+        else:
+            cache[key] = module_facts(key, parsed)
+    return cache[key]
+
+
+def _module_candidates(importer: Path, module: str) -> tuple[Path, ...]:
+    """Where an import of *module* from the file *importer* is looked for, in order.
+
+    The importer's own folder, its ``src/``, and a sibling folder named for the module:
+    the three places this repository's ``sys.path`` bootstraps put a module. An importer
+    that is itself in a ``src/`` also looks one level higher, since its tool's sibling
+    folders sit beside the tool, not beside ``src/``. A dotted name is not followed,
+    since its file depends on a package layout the walk does not model.
+    """
+    if "." in module:
+        return ()
+    here = importer.parent
+    filename = module + _PY_SUFFIX
+    found = (
+        here / filename,
+        here / _SRC_DIR / filename,
+        here.parent / module / filename,
+    )
+    if here.name == _SRC_DIR:
+        return (*found, here.parent.parent / module / filename)
+    return found
+
+
+def parser_predicate(
+    py_path: Path,
+    read_text: Callable[[Path], str],
+    *,
+    tree: ast.Module | None = None,
+    cache: FactsCache | None = None,
+) -> ParserPredicate:
+    """The predicate that says whether a call in *py_path* builds an argparse parser.
+
+    It resolves a constructor to its class, in the module or through an import found at
+    one of :func:`_module_candidates`, and follows the bases (``clidoc_astcli``). Every
+    file it cannot read or parse counts as absent, so the answer then falls back to the
+    name rule, never an error. *tree* is *py_path* already parsed; *cache* is the walk's.
+    """
+    walk_cache: FactsCache = {} if cache is None else cache
+    facts = _cached_facts(py_path, read_text, walk_cache, tree)
+    if facts is None:
+        return names_argument_parser
+    load = _module_loader(read_text, walk_cache)
+    return lambda func: resolves_to_parser(func, facts, load)
+
+
+def _module_loader(read_text: Callable[[Path], str], cache: FactsCache) -> ModuleLoader:
+    """The loader both follows share: an import's first readable candidate, via *cache*."""
+
+    def load(importer: ModuleFacts, module: str) -> ModuleFacts | None:
+        for candidate in _module_candidates(Path(importer.key), module):
+            found = _cached_facts(candidate, read_text, cache)
+            if found is not None:
+                return found
+        return None
+
+    return load
+
+
+def followed_trees(
+    py_path: Path,
+    read_text: Callable[[Path], str],
+    *,
+    cache: FactsCache | None = None,
+) -> tuple[ast.Module, ...]:
+    """The parsed modules a parser built in *py_path* is handed on to (``clidoc_follow``).
+
+    Check B reads their options beside the entry point's own. Each is parsed again here,
+    since the cache keeps facts rather than trees; one that can no longer be read or
+    parsed is left out, as is everything when *py_path* itself cannot be.
+    """
+    walk_cache: FactsCache = {} if cache is None else cache
+    facts = _cached_facts(py_path, read_text, walk_cache)
+    if facts is None:
+        return ()
+    trees: list[ast.Module] = []
+    for module in followed_modules(facts, _module_loader(read_text, walk_cache)):
+        try:
+            trees.append(ast.parse(read_text(Path(module.key))))
+        except _UNPARSEABLE:
+            continue  # gone or changed since its facts were read: read as unfollowed
+    return tuple(trees)
+
+
 def discover_cli_files(
     path: Path, excludes: Sequence[Path], *, read_text: Callable[[Path], str]
 ) -> list[Path]:
@@ -236,8 +366,11 @@ def discover_cli_files(
     cannot be read, decoded or parsed, and non-CLI modules are silently skipped, so one
     bad file never wedges the gate.
     """
+    cache: FactsCache = {}
     if path.is_file():
-        return [path] if is_cli_module(parse_source(path, read_text)) else []
+        tree = parse_source(path, read_text)
+        is_parser = parser_predicate(path, read_text, tree=tree, cache=cache)
+        return [path] if is_cli_module(tree, is_parser) else []
     found: list[Path] = []
     for dirpath, dirnames, filenames in os.walk(path):
         here = Path(dirpath)
@@ -246,6 +379,7 @@ def discover_cli_files(
             for d in dirnames
             if d not in _DEFAULT_EXCLUDE_DIRS
             and not venv_prune.is_virtualenv(here / d)
+            and not nested_checkout.is_nested_checkout(here / d)
             and not pyproject_config.is_under(here / d, excludes)
         ]
         for name in filenames:
@@ -254,10 +388,13 @@ def discover_cli_files(
                 continue
             if pyproject_config.is_under(candidate, excludes):
                 continue
-            try:
-                tree = parse_source(candidate, read_text)
-            except TargetError:
+            # Through the walk's cache: a module already read as another file's import
+            # is not read again, and one that could not be read is skipped either way.
+            # Its facts answer the CLI question, so its tree is freed once they are built.
+            walked = _cached_facts(candidate, read_text, cache)
+            if walked is None:
                 continue  # one bad file never wedges the walk
-            if is_cli_module(tree):
+            is_parser = parser_predicate(candidate, read_text, cache=cache)
+            if builds_a_parser(walked, is_parser):
                 found.append(candidate)
     return sorted(found)

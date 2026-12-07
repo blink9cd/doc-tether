@@ -3,7 +3,7 @@
 Catch doc-vs-code drift in Python `argparse` CLI tools, deterministically: the
 drift class that lint, tests, and coverage do not catch. Point it at a `.py`
 file or a directory (`--path`); it discovers CLI files (a `.py` that constructs
-an `argparse.ArgumentParser`, or a subclass whose name ends with it, such as
+an `argparse.ArgumentParser` or a class deriving from it, such as
 `stdio_utf8.EscapingArgumentParser`), pairs each with its sibling `<name>.md` (or,
 for a single-file `--path`, the doc `--doc` names), and runs the checks below. Exit
 `0` (clean) / `1` (a gating finding) / `2` (could not run). What is guaranteed: a
@@ -93,16 +93,36 @@ mismatch, and reports everything it cannot parse with confidence as advisory
 
   An `## Exit codes` section is read when present.
 
-**Where options are discovered, and the one boundary they cannot cross.** A file is a
+**Where options are discovered, and how they cross a module boundary.** A file is a
 subject when it constructs a parser, not when it calls `add_argument` or
 `parse_args`, and each subject is paired with its own sibling `.md`. Its options are then
 found by walking the whole module (`_iter_add_argument_calls` in
 `src/clidoc_astcli.py` walks the module's syntax tree, not `build_parser`'s body), so an
 option-adder helper defined in the same file and called from `build_parser` is
-discovered, and extracting such a helper within the entry point is safe. What the walk
-cannot cross is the module boundary: it follows no call into another file, so moving
-an option adder to a second module takes those options out of the entry point's view,
-and if that module constructs no parser it is not a subject at all.
+discovered, and extracting such a helper within the entry point is safe.
+
+A helper in another module is reached only by a call that hands it a parser
+(`src/clidoc_follow.py`). A name bound to a parser constructor (resolved through its class
+as discovery resolves one), to `add_subparsers`, `add_parser`, `add_argument_group` or
+`add_mutually_exclusive_group` is a handle. A call passing a handle to a module-level
+function, of the same module or of one imported by `import module` or
+`from module import name`, is followed into it. There the handle lands in the parameter it
+was passed to, positionally or by keyword, and is a handle again, so the follow is
+transitive: `build_parser` calling `stage.register(commands)`, which calls
+`compare.register(commands, ...)`, reads both modules. Every module entered counts whole,
+as the entry point does, for Check B in both directions: an option one defines must be
+documented, and a documented option it defines is not reported as one the CLI lacks.
+Its argument-group titles count when a pasted `--help` block is read. Checks A, C and D
+still read the entry point alone. The import lookup is discovery's (below) and can read
+files outside `--path`.
+
+The follow stops, and the result is the entry point's own options as before, at a call
+passing no handle (a helper the tool merely uses never lends the doc its options), at a
+module the lookup cannot find (a dotted or relative import, a missing or unparseable file),
+at a callee that is not a module-level `def` (a method, a class, an attribute chain), at a
+handle passed past the named parameters into `*args`, and after eight calls. A function
+re-entered with the same handles, by a path no shorter, is cut, which ends a cycle at its
+first revisit.
 
 **Subparser (subcommand) tools.** A tool built with `add_subparsers` documents its
 options across one arguments table per subcommand (`### setup arguments`,
@@ -150,11 +170,22 @@ scattered prose). The section runs to the next Markdown heading; a `#` line insi
 fenced code block (a shell comment) is not a heading and does not end it. These
 conservative choices keep Check B from ever false-failing a build on parse ambiguity.
 
-Discovery recognizes a parser by its class name: `ArgumentParser` itself, or a subclass
-whose name ends with `ArgumentParser`. A tool whose parser comes from a subclass named
-otherwise (`class TerminalSafeParser(argparse.ArgumentParser)`, say) is not discovered, so
-a directory walk silently skips it, and a single-file `--path` naming it exits `2` with
-`--path is not an argparse CLI`.
+Discovery recognizes a parser by what its class derives from, never by running it. A
+constructor passes on its name alone when that name is `ArgumentParser` or ends with it
+(`stdio_utf8.EscapingArgumentParser`), including a `from argparse import ArgumentParser
+as AP` alias. Otherwise its class is looked up, first in the same module, then in the
+module an import names, found in the importing file's folder, that folder's `src/`, or a
+sibling folder `<module>/<module>.py` (for an importing file inside a `src/`, also a
+folder beside its tool), and the class passes when one of its bases passes in turn. So
+`shellcheck_md`, whose `terminal_safe_parser.TerminalSafeParser` lives in its `src/` and
+derives from `stdio_utf8.EscapingArgumentParser`, is discovered. The import lookup can
+read files outside `--path` and inside excluded folders, though it never reports on them.
+The chain is followed through at most four classes, and a cycle stops it. A class it
+cannot follow (a dotted or relative import, an import inside a function, a module that is
+missing or does not parse, a chain past the cap) falls back to the name rule: such a tool
+is skipped by a directory walk, and a single-file `--path` naming it exits `2` with
+`--path is not an argparse CLI`. Check C reads the epilog of the same parser discovery
+found.
 
 ### Check C: stated floor vs version-gated imports
 
@@ -269,12 +300,20 @@ with `--doc` that carries a pasted `--help` block. See `samples/README.md` for b
 python cli_doc_consistency/test_cli_doc_consistency.py
 ```
 
+The two `--help` readers, `parse_help_defaults` (a rendered `--help`) and
+`parse_md_help_blocks` (one pasted into a doc), are `# fuzz-target`s, and
+`tests/test_properties.py` holds their property tests: over any text neither raises and each
+names only long options, and help rendered by argparse itself, at widths that wrap its
+entries, reads back with every default exact.
+
 ## Which files are read, and how
 
 The walk skips `test_*.py`, virtualenvs (by their `pyvenv.cfg` marker), caches
 (`.git`, `__pycache__`, `.mypy_cache`, `.ruff_cache`, `node_modules`, `.venv`) and
 packaging output (`build`, `dist`, `.tox`, `.nox`, where `pip install .` and test
-runners leave copies of each CLI without its doc). Source is decoded the way Python
+runners leave copies of each CLI without its doc). It also skips a nested checkout below
+the walked folder, such as a session worktree, by its `.git` entry, while a walk rooted at
+a checkout still reads it. Source is decoded the way Python
 decodes it: its coding cookie or BOM, else UTF-8. In a walk, a file that cannot be read,
 decoded or parsed is skipped, so one bad file never wedges the gate; a `--path` naming
 such a file is exit `2`. That includes source built to hurt the parser: a coding cookie

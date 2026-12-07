@@ -49,7 +49,7 @@ class LiveRenderSmokeTest(unittest.TestCase):
     _MD_MISMATCH = _MD_MATCH.replace("| 7 |", "| 9 |")
 
     def _run_main_dir(self, md: str) -> tuple[int, str]:
-        root = Path(tempfile.mkdtemp())
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         (root / "pyproject.toml").write_text(
             "[tool.other]\n", encoding="utf-8", newline="\n"
         )
@@ -109,6 +109,35 @@ class LiveRenderSmokeTest(unittest.TestCase):
         # The real seam degrades to a RenderFailure (fall back to AST) when it cannot run.
         rendered = mod._render_help(Path("x.py"), "definitely-not-a-real-binary-xyz")
         self.assertIsInstance(rendered, mod.RenderFailure)
+
+
+class ResolvedSubclassLiveTest(unittest.TestCase):
+    """A real tool whose parser class is named otherwise is discovered, and passes.
+
+    shellcheck_md builds ``terminal_safe_parser.TerminalSafeParser``, a class in its own
+    ``src/`` deriving from ``stdio_utf8.EscapingArgumentParser``. The name rule alone never
+    saw it; resolving the import does. It is a sibling tool folder, here and in every
+    export that ships the two together, so the path is derived from this file.
+    """
+
+    _CLI = (
+        Path(__file__).resolve().parent.parent.parent
+        / "shellcheck_md"
+        / "shellcheck_md.py"
+    )
+
+    def test_shellcheck_md_is_discovered_by_a_walk_and_by_name(self) -> None:
+        walk = mod.discover_cli_files(self._CLI.parent, [], read_text=mod._read_source)
+        single = mod.discover_cli_files(self._CLI, [], read_text=mod._read_source)
+        self.assertIn(self._CLI, walk)
+        self.assertEqual(single, [self._CLI])
+
+    def test_shellcheck_md_passes_with_its_help_rendered(self) -> None:
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            code = mod.main(["--path", str(self._CLI), "--run-help"])
+        self.assertEqual(code, 0, out.getvalue())
+        self.assertIn("FINAL RESULT: PASS", out.getvalue())
 
 
 class DocTranscriptionConsistencyTest(unittest.TestCase):

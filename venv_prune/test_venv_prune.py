@@ -122,13 +122,13 @@ class IsUnderVirtualenvTest(unittest.TestCase):
         plain.write_text("", encoding="utf-8", newline="")
         self.assertFalse(venv_prune.is_under_virtualenv(plain, self.root))
 
-    def test_a_path_outside_root_exhausts_the_walk(self) -> None:
-        """When *root* is not an ancestor at all, the walk runs out of parents rather
-        than looping forever, and an unrelated path is simply not in a virtualenv."""
-        with tempfile.TemporaryDirectory() as other:
-            stray = Path(other) / "x.py"
-            stray.write_text("", encoding="utf-8", newline="")
-            self.assertFalse(venv_prune.is_under_virtualenv(stray, self.root))
+    def test_a_path_outside_root_is_never_under_one(self) -> None:
+        """A *path* not below *root* is answered False without a walk: even a venv
+        marker in its own ancestor, outside *root*, is a directory never asked about."""
+        root = self.root / "scanned"
+        root.mkdir()
+        stray = self._venv_with("elsewhere-venv", relative="lib/x.py")
+        self.assertFalse(venv_prune.is_under_virtualenv(stray, root))
 
     def test_the_root_itself_is_never_tested(self) -> None:
         """The caller chose to scan *root*; a marker there must not blank the whole run.

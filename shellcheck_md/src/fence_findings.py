@@ -215,6 +215,7 @@ def dedent_body(body: Sequence[str], cap: int) -> tuple[int, tuple[str, ...]]:
     return width, tuple(line[width:] for line in body)
 
 
+# fuzz-target
 def extract_blocks(
     text: str, source: Path, langs: Sequence[str] = DEFAULT_LANGS
 ) -> list[ShellBlock]:

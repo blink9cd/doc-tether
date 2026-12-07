@@ -211,7 +211,7 @@ class MainTest(unittest.TestCase):
         return code, out.getvalue(), err.getvalue()
 
     def _tool_dir(self, py: str, md: str | None) -> Path:
-        root = Path(tempfile.mkdtemp())
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         (root / "pyproject.toml").write_text(
             "[tool.other]\n", encoding="utf-8", newline="\n"
         )
@@ -237,7 +237,7 @@ class MainTest(unittest.TestCase):
         self.assertIn("does not exist", err)
 
     def test_non_py_file(self) -> None:
-        root = Path(tempfile.mkdtemp())
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         f = root / "readme.txt"
         f.write_text("x", encoding="utf-8", newline="\n")
         code, _o, err = self._run(["--path", str(f)])
@@ -245,7 +245,7 @@ class MainTest(unittest.TestCase):
         self.assertIn("not a Python file", err)
 
     def test_malformed_config(self) -> None:
-        root = Path(tempfile.mkdtemp())
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         (root / "pyproject.toml").write_text(
             "[tool.cli_doc_consistency\n", encoding="utf-8", newline="\n"
         )

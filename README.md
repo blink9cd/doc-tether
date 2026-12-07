@@ -11,6 +11,10 @@ are the shared libraries the tools and their tests use, shipped with their own t
 | [`shellcheck_md`](shellcheck_md/shellcheck_md.md) | The `bash` and `sh` code blocks in Markdown, run through ShellCheck |
 | [`cli_doc_consistency`](cli_doc_consistency/cli_doc_consistency.md) | A Python command-line tool's doc, held to the options its `argparse` parser defines |
 
+`shell_lint` ships beside them because `shellcheck_md` runs its `SL004` check, a `mktemp`
+given no template, on every block; its guide is
+[`shell_lint/shell_lint.md`](shell_lint/shell_lint.md).
+
 Both install as pre-commit hooks and run directly from a clone; each section below says how.
 
 ## Install
@@ -135,7 +139,8 @@ file, line and column it came from:
 
 ```text
 samples/embedded_shell.md:26:6: note: Double quote to prevent globbing and word splitting. [SC2086]
-Checked 2 Markdown file(s): 1 shellcheck finding(s).
+samples/embedded_shell.md:37:1: error: mktemp without a template: ... [SL004]
+Checked 2 Markdown file(s): 2 shellcheck finding(s).
 ```
 
 That output is the shipped sample's, from
@@ -178,9 +183,9 @@ its old name. cli_doc_consistency reads the `argparse` parser out of each tool's
 fails when the doc and the parser disagree. It exits non-zero on a mismatch, so it can fail
 a commit or a build.
 
-It finds every Python file that constructs an `ArgumentParser` (or a subclass whose name
-ends with it) and pairs each with its doc: the `<name>.md` beside it, or, for one file, the
-doc `--doc` names. Then:
+It finds every Python file that constructs an `ArgumentParser` (or a class deriving from
+it, followed through the file's own module and its imports) and pairs each with its doc:
+the `<name>.md` beside it, or, for one file, the doc `--doc` names. Then:
 
 - **Every long option is documented, and no other is.** A `--long` option the parser
   defines but the doc omits fails, and so does one the doc lists that the parser does not
@@ -295,12 +300,21 @@ executed.
 - Only `argparse` is read. A tool built on another parser library is not found.
 - Positional arguments and short-only options are not compared with the doc: an
   undocumented `-v` or `input` passes. Only options with a `--long` name are.
-- A parser is recognized by its class name: `ArgumentParser`, or a subclass whose name ends
-  with it. A tool whose parser comes from a subclass named otherwise, such as
-  `class SafeParser(argparse.ArgumentParser)`, is skipped by a folder walk, and naming its
-  file in `--path` exits `2`, reporting it is not an argparse CLI.
-- Options are found anywhere in the tool's own file, helpers included, but a call into
-  another module is not followed: options added in a second file are invisible.
+- A parser class is followed to its bases in the same file, or through an import of a
+  module beside the file, in its `src/`, or in a sibling `<module>/<module>.py` (for a file <!-- claim-check: ignore -->
+  inside a `src/`, also a folder beside its tool), for at most four classes. That lookup <!-- claim-check: ignore -->
+  can read files outside `--path` and inside excluded folders, though it never reports on
+  them. A class reached only through a dotted or relative import or an import inside a
+  function, one in a module that is missing or does not parse, or one past that depth,
+  falls back to the class-name rule (`ArgumentParser`, or a name ending with it): its tool
+  is skipped by a folder walk, and naming its file in `--path` exits `2`, reporting it is
+  not an argparse CLI.
+- Options are found anywhere in the tool's own file, helpers included, and in a
+  module-level helper in another module when a parser handle (a parser, subparser, or
+  argument group) is passed to it, transitively up to eight calls. A call that passes no
+  handle, goes through a dotted or relative import, targets a method or class rather than a
+  module-level function, passes a handle through `*args`, or exceeds that depth is not
+  followed.
 - A hand-written usage line that does not start with `usage:` is not read as a `--help`
   block; only pasted `--help` output is.
 - An argument group whose title is computed rather than a string literal cannot be matched
@@ -334,10 +348,13 @@ python argv_budget/test_argv_budget.py
 python bounded_run/test_bounded_run.py
 python help_formatter/test_help_formatter.py
 python live_pid_guard/test_live_pid_guard.py
+python nested_checkout/test_nested_checkout.py
 python nothing_examined/test_nothing_examined.py
 python pyproject_config/test_pyproject_config.py
 python stdio_utf8/test_stdio_utf8.py
 python venv_prune/test_venv_prune.py
+python shell_lint/test_shell_lint.py
+python vcs_ignored/test_vcs_ignored.py
 ```
 
 ## License

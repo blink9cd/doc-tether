@@ -268,8 +268,12 @@ def check_md_mirror(
     python: str,
     allow_missing_doc: bool = False,
     run_help: bool = False,
+    followed: Sequence[ast.Module] = (),
 ) -> list[Finding]:
     """Verify the companion doc mirrors the parser (conservative; see module docstring).
+
+    The parser's options are *tree*'s and every *followed* module's: the modules a
+    parser built in *tree* is handed on to (``clidoc_follow``), read as part of it.
 
     A missing companion doc gates by default: a discovered argparse CLI must
     ship its doc. ``allow_missing_doc`` downgrades only that one finding to advisory;
@@ -285,12 +289,11 @@ def check_md_mirror(
         return [
             _missing_doc_finding(py_path, md_path, allow_missing_doc=allow_missing_doc)
         ]
-    options = cli_options_from_ast(tree)
+    trees = (tree, *followed)
+    options = [option for t in trees for option in cli_options_from_ast(t)]
+    titles = set().union(*(argument_group_titles(t) for t in trees))
     findings: list[Finding] = []
-    surfaces = [
-        *parse_md_arg_tables(md_text),
-        *parse_md_help_blocks(md_text, argument_group_titles(tree)),
-    ]
+    surfaces = [*parse_md_arg_tables(md_text), *parse_md_help_blocks(md_text, titles)]
     if not surfaces:
         findings.append(_no_option_surface_finding(md_path))
     else:

@@ -9,7 +9,10 @@ lives here rather than in the shared fixtures because this is its only caller.
 from __future__ import annotations
 
 import ast
+import contextlib
+import io
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -99,6 +102,27 @@ class FloorClaimLocationTest(unittest.TestCase):
         )
         self.assertIsInstance(mod._epilog_node(tree), ast.Constant)
 
+    def test_a_resolved_subclass_epilog_is_read(self) -> None:
+        # The name rule cannot see Safe; the predicate discovery resolved can, and the
+        # floor check must read the epilog of the parser discovery found.
+        tree = parse_module(
+            '"""Needs 3.9+."""\nimport argparse\nimport tomllib\n'
+            "class Safe(argparse.ArgumentParser): pass\n"
+            'Safe(epilog="Runs on 3.9+.")\n'
+        )
+        self.assertIsNone(mod._epilog_node(tree))
+
+        def is_safe(func: ast.expr) -> bool:
+            return isinstance(func, ast.Name) and func.id == "Safe"
+
+        self.assertIsInstance(mod._epilog_node(tree, is_safe), ast.Constant)
+        default = mod.check_floor(tree, Path("t.py"), Path("t.md"), None)
+        resolved = mod.check_floor(
+            tree, Path("t.py"), Path("t.md"), None, is_parser=is_safe
+        )
+        self.assertEqual([f.line for f in default], [1])
+        self.assertEqual([f.line for f in resolved], [1, 5])
+
     def test_is_formatter_class(self) -> None:
         self.assertTrue(mod._is_formatter_class(_class_def("class MyFormatter: pass")))
         self.assertTrue(
@@ -178,3 +202,33 @@ class CheckFloorTest(unittest.TestCase):
     def test_stated_floors_raw_lines(self) -> None:
         claims = mod.stated_floors("line one 3.9+\nline two\n3.13+ here\n")
         self.assertEqual([(c[0], c[1]) for c in claims], [(1, (3, 9)), (3, (3, 13))])
+
+
+class ResolvedParserFloorWiringTest(unittest.TestCase):
+    """The run reads the epilog of a parser only resolution finds, end to end in-process."""
+
+    def test_a_subclass_epilog_below_the_implied_floor_gates(self) -> None:
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        root = Path(scratch.name)
+        (root / "pyproject.toml").write_text(
+            "[tool.other]\n", encoding="utf-8", newline="\n"
+        )
+        (root / "tool.md").write_text(
+            "| Option | Meaning |\n| --- | --- |\n| `--path P` | p |\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        (root / "tool.py").write_text(
+            '"""Needs 3.11+."""\nimport argparse\nimport tomllib\n'
+            "class Safe(argparse.ArgumentParser): pass\n"
+            'p = Safe(epilog="Runs on 3.9+.")\n'
+            'p.add_argument("--path", help="p")\n',
+            encoding="utf-8",
+            newline="\n",
+        )
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            code = mod.main(["--path", str(root / "tool.py"), "--no-run-help"])
+        self.assertEqual(code, 1, out.getvalue())
+        self.assertIn("stated floor 3.9+", out.getvalue())

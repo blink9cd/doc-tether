@@ -16,6 +16,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
@@ -23,6 +24,9 @@ import cli_doc_consistency as mod  # noqa: E402 - import follows the sys.path bo
 
 _CLI_SOURCE = "import argparse\nargparse.ArgumentParser()\n"
 
+#: The program name every run reports under, whatever runner started the suite; derived,
+#: so a renamed tool needs no edit here.
+_PROG = Path(mod.__file__).name
 # The shape of the report's own last line.
 _VERDICT_LINE = re.compile(r"[A-Z_]+ FINAL RESULT: (?:PASS|FAIL)")
 
@@ -48,7 +52,14 @@ class _ScratchMixin(unittest.TestCase):
 
     def _run(self, args: list[str]) -> tuple[int, str, str]:
         out, err = io.StringIO(), io.StringIO()
-        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+        # The verdict label is the parser's prog, from argv[0]; pin it, or a runner such as
+        # `python -m unittest` turns the label into words the verdict pattern cannot match.
+        argv = [_PROG, *args]
+        with (
+            mock.patch.object(sys, "argv", argv),
+            contextlib.redirect_stdout(out),
+            contextlib.redirect_stderr(err),
+        ):
             code = mod.main(args)
         return code, out.getvalue(), err.getvalue()
 

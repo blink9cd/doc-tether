@@ -1,0 +1,205 @@
+#!/usr/bin/env python3
+"""Unit tests for vcs_ignored -- bare-runnable (python test_vcs_ignored.py).
+
+The happy paths build REAL git repositories under a temp dir: the module's whole
+claim is that git owns ignore semantics, and a faked git would only test the fake.
+The failure paths (absent, timeout, non-zero) inject the run seam, because a real
+git cannot be made to fail on demand -- which is why the seam exists.
+"""
+
+from __future__ import annotations
+
+import shutil
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+# The library under test sits beside this file; import it by location (section 7) so the
+# test runs from any cwd.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import vcs_ignored  # noqa: E402 - import follows the sys.path bootstrap above
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "bounded_run"))
+
+import bounded_run  # noqa: E402 - import follows the sys.path bootstrap above
+
+
+def _git(repo: Path, *args: str) -> None:
+    """Run one git command in *repo*, failing the test loudly if git itself fails."""
+    # bounded_run, not a capturing subprocess.run with a timeout (RL005): on expiry that
+    # shape kills only the direct child, then blocks re-reading pipes a grandchild still
+    # holds. run_bounded takes no check=, so check_returncode supplies the same
+    # raise-on-failure -- a git that fails here is a broken fixture, not a test outcome.
+    proc = bounded_run.run_bounded(
+        ["git", *args], timeout=vcs_ignored.DEFAULT_TIMEOUT_SECONDS, cwd=repo
+    )
+    proc.check_returncode()
+
+
+# A host without git on PATH skips these and still runs the seam-injected class below,
+# which needs no git: this library ships inside built kits, so an absent git must read
+# as an environment fact rather than as a red gate on code that is fine.
+@unittest.skipUnless(shutil.which("git"), "git is not on PATH")
+class RealRepoTest(unittest.TestCase):
+    """The answer against a real git work tree."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.repo = Path(self._tmp.name).resolve()
+        _git(self.repo, "init", "-q")
+        # A committed identity is needed for `git add`/`commit` on a bare machine.
+        _git(self.repo, "config", "user.email", "test@example.invalid")
+        _git(self.repo, "config", "user.name", "test")
+
+    def _write(self, rel: str, text: str = "x\n") -> Path:
+        path = self.repo / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        # newline="" keeps the fixture byte-identical on every host: text mode would
+        # otherwise translate "\n" to the platform line ending.
+        path.write_text(text, encoding="utf-8", newline="")
+        return path
+
+    def test_an_ignored_file_is_reported(self) -> None:
+        self._write(".gitignore", "scratch.log\n")
+        ignored = self._write("scratch.log")
+        self.assertIn(ignored, vcs_ignored.ignored_entries(self.repo))
+
+    def test_a_wholly_ignored_directory_collapses_to_one_entry(self) -> None:
+        # --directory is what lets a caller's os.walk prune the subtree instead of
+        # matching every file inside it.
+        self._write(".gitignore", "junk/\n")
+        self._write("junk/a.txt")
+        self._write("junk/b.txt")
+        entries = vcs_ignored.ignored_entries(self.repo)
+        self.assertIn(self.repo / "junk", entries)
+        self.assertNotIn(self.repo / "junk" / "a.txt", entries)
+
+    def test_a_tracked_file_is_never_reported_even_when_it_matches_a_rule(self) -> None:
+        # The predicate is "untracked AND ignored". git tracks it, so it ships, so the
+        # gate must still measure it -- this is why --others is on the command line.
+        self._write(".gitignore", "*.log\n")
+        kept = self._write("kept.log")
+        _git(self.repo, "add", "-f", "kept.log")
+        self.assertNotIn(kept, vcs_ignored.ignored_entries(self.repo))
+
+    def test_only_entries_under_the_target_are_returned(self) -> None:
+        self._write(".gitignore", "junk/\n")
+        self._write("junk/a.txt")
+        self._write("sub/junk/b.txt")
+        # sub/kept.txt is load-bearing, not scenery. `ls-files --directory` collapses a
+        # directory that NO pattern matches but whose every entry is ignored, so without
+        # a non-ignored file here git reports "sub/" itself -- and the target would then
+        # trip the target-is-ignored rule (exercised on its own below) before this
+        # under-the-target filter ever ran.
+        self._write("sub/kept.txt")
+        entries = vcs_ignored.ignored_entries(self.repo / "sub")
+        self.assertEqual(entries, (self.repo / "sub" / "junk",))
+
+    def test_a_target_inside_ignored_territory_prunes_nothing(self) -> None:
+        # Pointing a gate AT ignored output -- verifying a staged kit under an ignored
+        # dist/ before shipping it -- is deliberate. Pruning every candidate there would
+        # report a clean gate over nothing.
+        self._write(".gitignore", "dist/\n")
+        self._write("dist/staged/a.txt")
+        self.assertEqual(vcs_ignored.ignored_entries(self.repo / "dist"), ())
+        self.assertEqual(vcs_ignored.ignored_entries(self.repo / "dist" / "staged"), ())
+
+    def test_a_file_target_asks_about_its_parent(self) -> None:
+        # git -C needs a directory; a caller may legitimately point --path at one file.
+        # What that has to pin is WHICH directory git is asked about, so this reads the
+        # seam and not the return value: nothing is ever under a file, so () is the only
+        # value ANY implementation of that line could produce and asserting on it would
+        # pass just as happily with the file-handling deleted.
+        target = self._write(".gitignore", "scratch.log\n")
+        asked: list[Path] = []
+
+        def recording(args: list[str], cwd: Path, timeout: float) -> tuple[int, bytes]:
+            asked.append(cwd)
+            # Absent stops the sequence at the first call, so `asked` holds exactly the
+            # directory the module chose to ask about -- one value, not a haystack.
+            return vcs_ignored.GIT_ABSENT_CODE, b""
+
+        vcs_ignored.ignored_entries(target, run_git=recording)
+        self.assertEqual(asked, [self.repo])
+
+    @unittest.skipIf(
+        sys.platform == "win32", "creating a symlink needs a privilege there"
+    )
+    def test_an_ignored_symlink_never_excludes_the_tracked_tree_it_points_at(
+        self,
+    ) -> None:
+        # Regression: entries were resolve()d, so an ignored link `latest -> pkg` came
+        # back as pkg itself, and every caller pruned tracked, shipping source: a false
+        # clean. The pattern has no trailing slash, so git does report the link.
+        self._write(".gitignore", "latest\n")
+        self._write("pkg/mod.py")
+        _git(self.repo, "add", ".gitignore", "pkg/mod.py")
+        (self.repo / "latest").symlink_to("pkg", target_is_directory=True)
+        entries = vcs_ignored.ignored_entries(self.repo)
+        self.assertNotIn(self.repo / "pkg", entries)
+        self.assertEqual(entries, ())
+
+    def test_a_directory_outside_any_repository_prunes_nothing(self) -> None:
+        outside = Path(tempfile.mkdtemp())
+        self.addCleanup(lambda: outside.rmdir())
+        self.assertEqual(vcs_ignored.ignored_entries(outside), ())
+
+
+class SeamFailureTest(unittest.TestCase):
+    """Every could-not-ask branch resolves to (): prune nothing, measure more."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.target = Path(self._tmp.name).resolve()
+
+    def test_absent_git_prunes_nothing(self) -> None:
+        def absent(args: list[str], cwd: Path, timeout: float) -> tuple[int, bytes]:
+            return vcs_ignored.GIT_ABSENT_CODE, b""
+
+        self.assertEqual(vcs_ignored.ignored_entries(self.target, run_git=absent), ())
+
+    def test_an_empty_toplevel_prunes_nothing(self) -> None:
+        # git exited 0 but said nothing: not a work tree we can trust an answer from.
+        def blank(args: list[str], cwd: Path, timeout: float) -> tuple[int, bytes]:
+            return 0, b"  \n"
+
+        self.assertEqual(vcs_ignored.ignored_entries(self.target, run_git=blank), ())
+
+    def test_a_failing_ls_files_prunes_nothing(self) -> None:
+        # rev-parse succeeds, ls-files does not: the second call's failure branch.
+        def half_broken(
+            args: list[str], cwd: Path, timeout: float
+        ) -> tuple[int, bytes]:
+            if args[0] == "rev-parse":
+                return 0, str(self.target).encode("utf-8") + b"\n"
+            return 1, b""
+
+        self.assertEqual(
+            vcs_ignored.ignored_entries(self.target, run_git=half_broken), ()
+        )
+
+    def test_a_timeout_prunes_nothing(self) -> None:
+        def slow(args: list[str], cwd: Path, timeout: float) -> tuple[int, bytes]:
+            return vcs_ignored.GIT_TIMEOUT_CODE, b""
+
+        self.assertEqual(vcs_ignored.ignored_entries(self.target, run_git=slow), ())
+
+    def test_a_trailing_slash_on_a_directory_entry_is_normalized(self) -> None:
+        # git ls-files --directory emits "junk/"; pathlib must not leave a stray segment.
+        def one_dir(args: list[str], cwd: Path, timeout: float) -> tuple[int, bytes]:
+            if args[0] == "rev-parse":
+                return 0, str(self.target).encode("utf-8") + b"\n"
+            return 0, b"junk/\x00"
+
+        self.assertEqual(
+            vcs_ignored.ignored_entries(self.target, run_git=one_dir),
+            (self.target / "junk",),
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -15,10 +15,15 @@ import sys
 import textwrap
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import cli_doc_consistency as mod  # noqa: E402 - import follows the sys.path bootstrap above
+
+# The resolver's helpers are not re-exported through the entry point: its import list is
+# for the names main itself needs, and src/ is on sys.path once it has been imported.
+import clidoc_astcli as astcli  # noqa: E402 - same bootstrap
 from _fixtures import parse_module  # noqa: E402 - beside this module, via the loader's top_level_dir
 
 
@@ -59,6 +64,241 @@ class IsCliModuleTest(unittest.TestCase):
 
     def test_no_calls_at_all(self) -> None:
         self.assertFalse(mod.is_cli_module(parse_module("y = 1\n")))
+
+    def test_an_injected_predicate_replaces_the_name_rule(self) -> None:
+        # An alias the name rule cannot read is a CLI once the caller's predicate says so.
+        tree = parse_module("AP()")
+        self.assertFalse(mod.is_cli_module(tree))
+        self.assertTrue(
+            mod.is_cli_module(
+                tree, is_parser=lambda f: isinstance(f, ast.Name) and f.id == "AP"
+            )
+        )
+
+
+def _facts(source: str, key: str = "cli.py") -> astcli.ModuleFacts:
+    """The resolver's view of *source* (dedented), filed under *key*."""
+    return astcli.module_facts(key, parse_module(source))
+
+
+def _no_modules(_importer: astcli.ModuleFacts, _name: str) -> None:
+    """A loader that finds no module at all: only same-module classes resolve."""
+    return None
+
+
+def _resolves(source: str, loader: astcli.ModuleLoader = _no_modules) -> bool:
+    """Whether *source*'s module builds a parser, through the resolving predicate."""
+    facts = _facts(source)
+    return mod.is_cli_module(
+        parse_module(source),
+        is_parser=lambda func: astcli.resolves_to_parser(func, facts, loader),
+    )
+
+
+def _loader(modules: dict[str, str]) -> astcli.ModuleLoader:
+    """A loader serving each named module's source, and nothing else."""
+
+    def load(_importer: astcli.ModuleFacts, name: str) -> astcli.ModuleFacts | None:
+        source = modules.get(name)
+        return None if source is None else _facts(source, key=f"{name}.py")
+
+    return load
+
+
+class ImportBindingsTest(unittest.TestCase):
+    def test_each_import_form_binds_its_local_name(self) -> None:
+        tree = parse_module(
+            """
+            import argparse
+            import stdio_utf8 as su
+            import pkg.sub
+            from helpers import Parser as P, Other
+            from . import relative
+            from .near import Near
+            def f():
+                import lazy
+            """
+        )
+        self.assertEqual(
+            astcli.import_bindings(tree),
+            {
+                "argparse": ("argparse", None),
+                "su": ("stdio_utf8", None),
+                "pkg": ("pkg", None),
+                "P": ("helpers", "Parser"),
+                "Other": ("helpers", "Other"),
+            },
+        )
+
+    def test_class_bases_are_the_module_level_classes(self) -> None:
+        tree = parse_module(
+            """
+            class A(argparse.ArgumentParser): pass
+            class B: pass
+            def f():
+                class Inner(A): pass
+            """
+        )
+        bases = astcli.class_bases(tree)
+        self.assertEqual(sorted(bases), ["A", "B"])
+        self.assertEqual(ast.unparse(bases["A"][0]), "argparse.ArgumentParser")
+        self.assertEqual(bases["B"], ())
+
+    def test_callees_keep_each_nameable_call_once(self) -> None:
+        tree = parse_module(
+            """
+            p.add(); p.add(); f(); f(); make().AP(); make().AP()
+            make()(); items[0]()
+            """
+        )
+        callees = [ast.unparse(e) for e in astcli.module_facts("m.py", tree).callees]
+        # A call result or a subscript names no class, so it is not kept.
+        self.assertEqual(callees, ["p.add", "f", "make().AP", "make"])
+
+    def test_the_facts_answer_as_the_tree_does(self) -> None:
+        """Both sides give each form's expected answer, by the name rule and resolving.
+
+        An unresolvable x.Safe() first must not shadow the helper.Safe() that resolves
+        (the dedup key keeps the owner), a call inside a function counts, and a call
+        result or a subscript names no parser.
+        """
+        safe = "import argparse\nclass Safe(argparse.ArgumentParser): pass\n"
+        helper = _loader({"helper": safe})
+        nested = "import argparse\ndef main():\n    p = argparse.ArgumentParser()\n"
+        cases = (  # source, then (by the name rule, by resolving)
+            ("import argparse\np = argparse.ArgumentParser()\n", (True, True)),
+            (safe + "Safe()\n", (False, True)),
+            ("x.ArgumentParser()", (True, True)),
+            ("make().ArgumentParser()", (True, True)),
+            ("class Box(dict): pass\nBox()\n", (False, False)),
+            ("y = 1\n", (False, False)),
+            ("import helper\nx.Safe()\nhelper.Safe()\n", (False, True)),
+            (nested, (True, True)),
+            ("make()()\n", (False, False)),
+            ("items[0]()\n", (False, False)),
+        )
+        for source, wants in cases:
+            tree = parse_module(source)
+            facts = astcli.module_facts("m.py", tree)
+
+            def resolving(func: ast.expr, f: astcli.ModuleFacts = facts) -> bool:
+                return astcli.resolves_to_parser(func, f, helper)
+
+            predicates = (astcli.names_argument_parser, resolving)
+            for is_parser, want in zip(predicates, wants, strict=True):
+                with self.subTest(source=source, is_parser=is_parser):
+                    self.assertIs(astcli.builds_a_parser(facts, is_parser), want)
+                    self.assertIs(mod.is_cli_module(tree, is_parser), want)
+
+
+class ResolvesToParserTest(unittest.TestCase):
+    def test_a_same_module_subclass_named_otherwise_is_a_cli(self) -> None:
+        source = "import argparse\nclass Safe(argparse.ArgumentParser): pass\nSafe()\n"
+        self.assertFalse(mod.is_cli_module(parse_module(source)))
+        self.assertTrue(_resolves(source))
+
+    def test_an_alias_of_the_parser_is_a_cli(self) -> None:
+        self.assertTrue(_resolves("from argparse import ArgumentParser as AP\nAP()"))
+        self.assertTrue(
+            _resolves(
+                "from argparse import ArgumentParser as AP\n"
+                "class Safe(AP): pass\nSafe()\n"
+            )
+        )
+
+    def test_a_factory_still_is_not_a_cli(self) -> None:
+        for source in (
+            "ArgumentParserFactory()",
+            "f.ArgumentParserFactory()",
+            "from f import ArgumentParserFactory as F\nF()",
+            "class F(ArgumentParserFactory): pass\nF()",
+        ):
+            with self.subTest(source=source):
+                self.assertFalse(_resolves(source))
+
+    def test_an_unrelated_class_is_not_a_cli(self) -> None:
+        self.assertFalse(_resolves("class Box(dict): pass\nBox()\nprint(1)"))
+
+    def test_an_imported_class_resolves_through_the_loader(self) -> None:
+        helpers = "import argparse\nclass Safe(argparse.ArgumentParser): pass\n"
+        load = _loader({"helpers": helpers})
+        self.assertTrue(_resolves("from helpers import Safe\nSafe()", load))
+        self.assertTrue(_resolves("import helpers\nhelpers.Safe()", load))
+        self.assertTrue(_resolves("import helpers as h\nh.Safe()", load))
+        self.assertFalse(_resolves("import helpers\nhelpers.Missing()", load))
+        self.assertFalse(_resolves("import gone\ngone.Safe()", load))
+        self.assertFalse(_resolves("from gone import Safe\nSafe()", load))
+
+    def test_names_the_resolver_cannot_follow_are_not_parsers(self) -> None:
+        load = _loader({"helpers": "class Safe(ArgumentParser): pass\n"})
+        for source in (
+            "from helpers import Safe\nSafe.make()",  # attribute of a class, not a module
+            "import helpers\nhelpers.inner.Safe()",  # an attribute chain
+            "make()()",  # a call result
+            "x = 1\nx()",  # a name bound by neither a class nor an import
+        ):
+            with self.subTest(source=source):
+                self.assertFalse(_resolves(source, load))
+
+    def test_a_cycle_terminates_false(self) -> None:
+        load = _loader(
+            {
+                "a": "from b import B\nclass A(B): pass\n",
+                "b": "from a import A\nclass B(A): pass\n",
+            }
+        )
+        self.assertFalse(_resolves("from a import A\nA()", load))
+        self.assertFalse(_resolves("class A(B): pass\nclass B(A): pass\nA()"))
+
+    def test_a_cycle_stops_at_its_first_revisit_not_at_the_cap(self) -> None:
+        # The cap would end a cycle too, so the cycle tests above pass without the
+        # visited set. Raising the cap leaves the revisit check the only thing that
+        # stops this one after three loads (a, b, then a again) rather than fifty.
+        modules = _loader(
+            {
+                "a": "from b import B\nclass A(B): pass\n",
+                "b": "from a import A\nclass B(A): pass\n",
+            }
+        )
+        loads: list[str] = []
+
+        def counting(
+            importer: astcli.ModuleFacts, name: str
+        ) -> astcli.ModuleFacts | None:
+            loads.append(name)
+            return modules(importer, name)
+
+        with mock.patch.object(astcli, "MAX_CLASS_HOPS", 50):
+            self.assertFalse(_resolves("from a import A\nA()", counting))
+        self.assertEqual(loads, ["a", "b", "a"])
+
+    def test_a_diamond_is_not_cut_short_by_its_longer_branch(self) -> None:
+        # Regression: one visited set shared by every branch let the long branch
+        # (A, B, C, D, then E past the cap) mark D visited, so the short branch
+        # (A, X, D, E) was refused although it reaches the parser within the cap.
+        source = """
+            import argparse
+            class E(argparse.ArgumentParser): pass
+            class D(E): pass
+            class C(D): pass
+            class B(C): pass
+            class X(D): pass
+            class A(B, X): pass
+            A()
+            """
+        self.assertTrue(_resolves(source))
+
+    def test_the_chain_is_capped_at_four_classes(self) -> None:
+        def chain(length: int) -> str:
+            names = [f"C{i}" for i in range(length)]
+            lines = [f"class {names[-1]}(argparse.ArgumentParser): pass"]
+            lines += [
+                f"class {n}({names[i + 1]}): pass" for i, n in enumerate(names[:-1])
+            ]
+            return "import argparse\n" + "\n".join(lines) + "\nC0()\n"
+
+        self.assertTrue(_resolves(chain(astcli.MAX_CLASS_HOPS)))
+        self.assertFalse(_resolves(chain(astcli.MAX_CLASS_HOPS + 1)))
 
 
 class CliOptionsFromAstTest(unittest.TestCase):

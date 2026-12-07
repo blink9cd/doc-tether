@@ -5,7 +5,9 @@ bash/sh block (indented ones included; see [What counts as a
 block](#what-counts-as-a-block)), runs `shellcheck` over each (with a synthesized
 shebang for dialect detection), and reports any finding remapped to its original
 `file:line:column`. Exit status is non-zero when shellcheck reports anything, so it
-can fail a build or a commit beside the other linters.
+can fail a build or a commit beside the other linters. Each block also gets `shell_lint`'s own
+`SL004` check, a `mktemp` given no template (see [Bare `mktemp`](#bare-mktemp-sl004)), and
+its findings count toward that exit status too.
 
 ## What it does
 
@@ -116,13 +118,28 @@ often not on it. Failing that, the bare name `shellcheck` is run from PATH.
 `--shellcheck`. Run it from a project root, or from a pre-commit hook, beside the
 other linters.
 
-**Exit codes:** `0` clean · `1` shellcheck findings reported · `2` untrusted pyproject
+**Exit codes:** `0` clean · `1` findings reported (shellcheck's or `SL004`) · `2` untrusted pyproject
 config (`[tool.shellcheck_md]` malformed or unreadable), a `--files` entry that is not a
 file, a Markdown file that cannot be read as UTF-8 text (every such file is named), a
 temporary script, folder or rc-file copy that could not be written (named as a write, never
 as a missing `shellcheck`), a symlinked rc file (refused, not followed), or `shellcheck`
 could not be run or reached no verdict: not found, unable to start, outlasted
-`--timeout-seconds`, or an exit status that carries no verdict (next section).
+`--timeout-seconds`, passed its memory bound, or an exit status that carries no verdict (next section).
+
+## Bare `mktemp` (`SL004`)
+
+Every extracted block is also run through `shell_lint`'s `SL004` detector, imported from
+`shell_lint` rather than copied, so a script and a Markdown recipe are judged by one rule.
+Most of the tree's bare `mktemp` calls live in Markdown recipes that sessions run by hand,
+which is why a scripts-only rule would miss most of the leak. What is flagged, what is
+not, the stated limits and the reasoned suppression directive are all in
+[`shell_lint.md`](../shell_lint/shell_lint.md#bare-mktemp-sl004).
+
+What is this tool's own is the mapping: a finding lands on its Markdown line, at the block's
+indentation plus one, by the same remap `shellcheck`'s findings take. The check runs on the
+fences of the languages selected (`--lang`) and is not affected by an rc file's `disable=`,
+since it is not a `shellcheck` code. A run whose `shellcheck` cannot run is still exit `2`. The
+summary line still reads `shellcheck finding(s)`, and counts `SL004` findings in that total.
 
 ## ShellCheck's exit status
 
@@ -238,6 +255,33 @@ a wedged `shellcheck` is named by this tool rather than killed generically from 
 timeout abandons the remaining batches rather than retrying them: a wedged backend is an
 environment fault the next batch would only reproduce, at another full bound each.
 
+## The memory bound
+
+Each `shellcheck` call also carries a memory bound on its whole process tree, 2 GiB
+(`MEMORY_LIMIT_BYTES` in `src/shellcheck_launch.py`), held by `bounded_run`'s watchdog,
+which kills the tree on a breach. A fence comes from whatever Markdown the run reads, and
+ShellCheck's memory grows with what it parses: a heredoc of 16,000 lines measured about
+250 MB, roughly linear, so a few hundred thousand lines in one fence reach several gigabytes
+long before the time bound expires. A whole tree of about 2,300 fences peaked near 65 MB in
+one call, so the bound is some thirty times a real run. A breach, and a watchdog that could
+not read the tree, are both a could-not-run (exit `2`) naming the bound, and they abandon the
+remaining batches just as a timeout does.
+
+The bound is held on macOS and Linux only. `bounded_run` has no memory watchdog on Windows
+yet and refuses the option there, so on Windows each call keeps the time bound alone.
+
+## Stress and property tests
+
+The call that hands fence text to ShellCheck carries both bounds above, so a pathological
+fence costs a could-not-run, never the machine. `tests/shell_mutate.py` generates that kind
+of fence on purpose, for stressing ShellCheck: deep nesting, a heredoc filling a size
+budget, an unterminated quote or substitution, and token splices. Its own suite proves each
+mutator never raises, stays within its size limit, and is deterministic for a given seed.
+
+`extract_blocks` is a `# fuzz-target`, and `tests/test_properties.py` holds its
+`test_fuzz_extract_blocks`: over any text it never raises, and every block points at a real
+opening fence and carries exactly the source lines below it.
+
 ## The command-line ceiling, and the misleading diagnostic it causes
 
 Every extracted block becomes a temporary script, and every one of those paths travels to
@@ -287,14 +331,15 @@ $ python shellcheck_md.py --root samples
 Checked 2 Markdown file(s): 0 shellcheck finding(s).
 ```
 
-Adding `--lang ksh` lints the sample's deliberately-dirty `ksh` block; the
-`SC2086` finding is remapped from the temporary script back to the source
-Markdown line, and the tool exits 1:
+Adding `--lang ksh` lints the sample's two deliberately-dirty `ksh` blocks; the
+`SC2086` and `SL004` findings are remapped back to their source Markdown lines, and
+the tool exits 1:
 
 ```text
 $ python shellcheck_md.py --root samples --lang ksh
 samples/embedded_shell.md:26:6: note: Double quote to prevent globbing and word splitting. [SC2086]
-Checked 2 Markdown file(s): 1 shellcheck finding(s).
+samples/embedded_shell.md:37:1: error: mktemp without a template: … [SL004]
+Checked 2 Markdown file(s): 2 shellcheck finding(s).
 ```
 
 See `samples/README.md` for why the demonstration block is tagged `ksh`.
@@ -358,6 +403,9 @@ argparse's own usage and error text quotes the command line too ("unrecognized a
   the gate catches shell in malformed Markdown too.
 - `--root`'s directory prune judges only the parts of a path below the root, so a root
   that itself sits inside a `node_modules` or `.venv` is still searched.
+- `--root` also skips any other checkout below it (a directory holding a `.git` file or
+  folder, such as a session worktree), but never `--root` itself, so a run rooted at a
+  worktree still lints it.
 - Each temporary script is named for its serial number, block and line, with up to 64
   characters of the Markdown file's stem (characters outside `A-Z a-z 0-9 . _ -` become
   `_`), so a long or non-ASCII filename cannot push a script's name past the filesystem's

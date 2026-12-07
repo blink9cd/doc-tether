@@ -28,7 +28,7 @@ computes `sys.prefix` by locating precisely that file. Keying on the marker make
 verdict independent of the name, so every venv prunes for the same reason: state is read
 from its authoritative source, not from a proxy.
 
-Two consequences worth stating plainly:
+Two consequences:
 
 - **It is additive.** Each tool keeps its existing name set. A half-built or
   partially-deleted venv whose `pyvenv.cfg` was never written still must not be walked,
@@ -42,7 +42,7 @@ Two consequences worth stating plainly:
 | Function | Returns |
 | --- | --- |
 | `is_virtualenv(path)` | `True` when *path* holds a `pyvenv.cfg` file, else `False` |
-| `is_under_virtualenv(path, root)` | `True` when any ancestor of *path* below *root* is a virtualenv |
+| `is_under_virtualenv(path, root)` | `True` when any ancestor of *path* below *root* is a virtualenv; `False` for a *path* not below *root* |
 
 Call `is_virtualenv` once per directory at a walk's prune step, on the directory itself
 rather than on its children, so a venv root is never entered and nothing beneath it is
@@ -56,8 +56,11 @@ at all, while filtering pays for every path it then discards.
 
 *root* is exclusive and bounds the search. A marker on *root* itself is ignored,
 because the caller deliberately chose to scan it and one stray file must not blank the
-whole run; stopping there also keeps the walk from escaping upward into directories the
-caller never asked about.
+whole run. Stopping there also keeps the walk from escaping upward into directories the
+caller never asked about, so a *path* not strictly below *root* is never under a
+virtualenv: nothing at or above *root* is examined. Membership is lexical, as
+`nested_checkout`'s is: *path* and *root* must be spelled alike (both resolved, or both
+unresolved; both absolute, or both relative), otherwise the answer is `False`.
 
 A path that cannot be examined (missing, permission-denied, or not a directory) reads
 as *not* a virtualenv. That direction is deliberate for a gate: a wrong `False` costs a

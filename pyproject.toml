@@ -10,7 +10,7 @@ build-backend = "setuptools.build_meta"
 # The repository's name. The README's title carries it too, so a rename changes both.
 name = "doc-tether"
 # A minor release adds a tool or changes a tool's surface; a patch release changes neither.
-version = "0.3.2"
+version = "0.4.0"
 description = "Checks that keep documentation tethered to the code and commands it describes: ShellCheck for the shell fenced in Markdown, and a command-line tool's docs held to its argparse definition."
 readme = "README.md"
 license = "AGPL-3.0-or-later"
@@ -62,7 +62,11 @@ packages = [
   "doc_tether.help_formatter",
   "doc_tether.nothing_examined",
   "doc_tether.venv_prune",
+  "doc_tether.nested_checkout",
   "doc_tether.argv_budget",
+  "doc_tether.shell_lint",
+  "doc_tether.shell_lint.src",
+  "doc_tether.vcs_ignored",
 ]
 
 [tool.ruff]
@@ -106,8 +110,13 @@ mypy_path = [
   "$MYPY_CONFIG_FILE_DIR/help_formatter",
   "$MYPY_CONFIG_FILE_DIR/nothing_examined",
   "$MYPY_CONFIG_FILE_DIR/venv_prune",
+  "$MYPY_CONFIG_FILE_DIR/nested_checkout",
   "$MYPY_CONFIG_FILE_DIR/argv_budget",
   "$MYPY_CONFIG_FILE_DIR/live_pid_guard",
+  "$MYPY_CONFIG_FILE_DIR/shell_lint",
+  "$MYPY_CONFIG_FILE_DIR/shell_lint/src",
+  "$MYPY_CONFIG_FILE_DIR/shell_lint/tests",
+  "$MYPY_CONFIG_FILE_DIR/vcs_ignored",
 ]
 
 # This repository holds itself to its own check, so the command-line tools it discovers stay
@@ -120,6 +129,11 @@ check_positionals = true
 # cli_doc_consistency's samples are two fake CLIs, each drifting from its doc on purpose so
 # a by-hand run shows a real catch.
 exclude = ["cli_doc_consistency/samples"]
+
+# shell_lint's samples are deliberately dirty scripts, so a by-hand run shows each finding
+# source. shell_lint reads this table, so a run over the whole tree leaves them out.
+[tool.shell_lint]
+exclude = ["shell_lint/samples"]
 
 [tool.coverage.run]
 # Branch coverage, not line coverage: a line can run while one side of its condition never

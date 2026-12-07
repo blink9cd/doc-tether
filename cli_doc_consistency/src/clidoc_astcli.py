@@ -19,19 +19,24 @@ test would run its module-level code, and a tool whose parser is built inside ``
 would need that call made. So every fact here is derived statically, and anything that
 cannot be proven from a literal is skipped rather than guessed. That is why a
 non-literal first argument is not reported as positional, and a computed default is not
-compared against the doc.
+compared against the doc. The same holds for which class a parser is built from: a class
+is followed to its bases, through an import where the caller can find the module, and a
+class that cannot be followed falls back to the name rule rather than being guessed at.
 
 Entry point assumptions
 -----------------------
 Pure functions over an ``ast`` tree: no filesystem, no subprocesses, no streams, no
-sibling libraries. Importing this module on its own needs no import order.
+sibling libraries. Finding an imported module is the caller's, passed in as a loader.
+Importing this module on its own needs no import order.
 """
 
 from __future__ import annotations
 
 import ast
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
+from dataclasses import dataclass, field
 
+from clidoc_calls import FunctionFacts, function_facts
 from clidoc_model import OptionInfo
 
 
@@ -56,12 +61,198 @@ def names_argument_parser(func: ast.expr) -> bool:
     return isinstance(func, ast.Name) and func.id.endswith(_PARSER_NAME_SUFFIX)
 
 
-def is_cli_module(tree: ast.Module) -> bool:
-    """True when *tree* constructs an argparse parser (our CLI signal)."""
+#: Whether a call's *func* builds an argparse parser. The name rule above is the default;
+#: discovery passes one that also follows a class to its bases (``clidoc_targets``).
+ParserPredicate = Callable[[ast.expr], bool]
+
+
+def is_cli_module(
+    tree: ast.Module, is_parser: ParserPredicate = names_argument_parser
+) -> bool:
+    """True when *tree* constructs an argparse parser (our CLI signal), per *is_parser*."""
     return any(
-        isinstance(node, ast.Call) and names_argument_parser(node.func)
-        for node in ast.walk(tree)
+        isinstance(node, ast.Call) and is_parser(node.func) for node in ast.walk(tree)
     )
+
+
+# ---------------------------------------------------------------------------
+# Resolving a parser class by what it derives from, not by its name.
+# ---------------------------------------------------------------------------
+#: How many classes one constructor may be followed through before the answer is "no".
+#: A real parser sits one or two classes from argparse; the cap bounds a pathological
+#: chain. A cycle is cut sooner, at its first revisit, by the classes already on the path
+#: being followed (each branch carries its own, so one branch never refuses another).
+MAX_CLASS_HOPS = 4
+
+#: What a local name is bound to by an import: ``(module, attribute)``, where the attribute
+#: is None for ``import module`` itself.
+Binding = tuple[str, str | None]
+
+
+@dataclass(frozen=True)
+class ModuleFacts:
+    """What the resolver reads from one module: its identity, classes, and imports.
+
+    *key* names the module for the visited path and for the loader, which is the only
+    party that knows what it means (``clidoc_targets`` uses the file's path). *callees*
+    are the calls a parser predicate can name (:func:`call_targets`), so whether the
+    module builds a parser can be asked of these facts once its tree is gone. *functions*
+    are what ``clidoc_follow`` reads to follow a parser handed on to another module.
+    """
+
+    key: str
+    classes: dict[str, tuple[ast.expr, ...]]
+    bindings: dict[str, Binding]
+    callees: tuple[ast.expr, ...] = ()
+    functions: dict[str, FunctionFacts] = field(default_factory=dict)
+
+
+#: Find the module an import names, as seen from the importing module; None when it
+#: cannot be found or read. Injected, so this module never touches the filesystem.
+ModuleLoader = Callable[[ModuleFacts, str], ModuleFacts | None]
+
+
+def import_bindings(tree: ast.Module) -> dict[str, Binding]:
+    """Each module-level import's local name, mapped to the module and attribute it binds.
+
+    ``import a.b`` binds ``a`` to module ``a``, as Python does. A relative import is left
+    out: which file it names depends on a package the walk does not model. So is an import
+    inside a function, which binds nothing at module scope.
+    """
+    bindings: dict[str, Binding] = {}
+    for node in tree.body:
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.asname is not None:
+                    bindings[alias.asname] = (alias.name, None)
+                else:
+                    top = alias.name.split(".")[0]
+                    bindings[top] = (top, None)
+        elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+            for alias in node.names:
+                bindings[alias.asname or alias.name] = (node.module, alias.name)
+    return bindings
+
+
+def class_bases(tree: ast.Module) -> dict[str, tuple[ast.expr, ...]]:
+    """Each module-level class's name, mapped to its base expressions in order."""
+    return {
+        node.name: tuple(node.bases)
+        for node in tree.body
+        if isinstance(node, ast.ClassDef)
+    }
+
+
+def call_targets(tree: ast.Module) -> tuple[ast.expr, ...]:
+    """Each distinct call target in *tree* that could name a class, first one first.
+
+    A bare name and a dotted name are kept; a call result or a subscript names no class,
+    so no predicate here can accept it. An attribute of anything but a name is judged by
+    its attribute alone, so one of each attribute name is enough.
+    """
+    kept: dict[tuple[str, str | None], ast.expr] = {}
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        func = node.func
+        if isinstance(func, ast.Name):
+            kept.setdefault((func.id, None), func)
+        elif isinstance(func, ast.Attribute):
+            owner = func.value.id if isinstance(func.value, ast.Name) else ""
+            kept.setdefault((func.attr, owner), func)
+    return tuple(kept.values())
+
+
+def module_facts(key: str, tree: ast.Module) -> ModuleFacts:
+    """The resolver's view of *tree*, filed under *key*; it keeps no reference to *tree*."""
+    return ModuleFacts(
+        key=key,
+        classes=class_bases(tree),
+        bindings=import_bindings(tree),
+        callees=call_targets(tree),
+        functions=function_facts(tree),
+    )
+
+
+def builds_a_parser(facts: ModuleFacts, is_parser: ParserPredicate) -> bool:
+    """:func:`is_cli_module` asked of a module's facts rather than its tree."""
+    return any(is_parser(func) for func in facts.callees)
+
+
+def resolves_to_parser(func: ast.expr, facts: ModuleFacts, load: ModuleLoader) -> bool:
+    """True when *func*, read in the module *facts* describes, builds an argparse parser.
+
+    It passes by the name rule, by naming an imported ``*ArgumentParser`` under an alias,
+    or by naming a class one of whose bases passes in turn, within :data:`MAX_CLASS_HOPS`
+    classes. Anything the resolver cannot follow (an unknown name, a module *load* cannot
+    find, an attribute chain) is simply not a parser, never an error.
+    """
+    return _resolves(func, facts, load, hops=0, path=frozenset())
+
+
+def _resolves(
+    expr: ast.expr,
+    facts: ModuleFacts,
+    load: ModuleLoader,
+    *,
+    hops: int,
+    path: frozenset[tuple[str, str]],
+) -> bool:
+    """One step of :func:`resolves_to_parser`: *expr* itself, then each base of its class.
+
+    *path* is the classes between the constructor and *expr*. Each base gets its own
+    copy, so a class one branch gave up on (past the cap, say) is still open to another
+    that reaches it in fewer classes.
+    """
+    if names_argument_parser(expr) or _aliases_a_parser(expr, facts):
+        return True
+    if hops >= MAX_CLASS_HOPS:
+        return False
+    target = _class_target(expr, facts, load)
+    if target is None:
+        return False
+    owner, name = target
+    if (owner.key, name) in path:
+        return False  # a cycle: this class is already on the path being followed
+    onward = path | {(owner.key, name)}
+    return any(
+        _resolves(base, owner, load, hops=hops + 1, path=onward)
+        for base in owner.classes.get(name, ())
+    )
+
+
+def _aliases_a_parser(expr: ast.expr, facts: ModuleFacts) -> bool:
+    """True when *expr* is a local name imported from a ``*ArgumentParser`` under an alias."""
+    if not isinstance(expr, ast.Name):
+        return False
+    bound = facts.bindings.get(expr.id)
+    return bound is not None and (bound[1] or "").endswith(_PARSER_NAME_SUFFIX)
+
+
+def _class_target(
+    expr: ast.expr, facts: ModuleFacts, load: ModuleLoader
+) -> tuple[ModuleFacts, str] | None:
+    """The module and class name *expr* refers to, or None when it cannot be followed.
+
+    A bare name is a class of this module first (a local definition shadows an import),
+    else a ``from module import Class``; ``module.Class`` needs ``import module``.
+    """
+    if isinstance(expr, ast.Name):
+        if expr.id in facts.classes:
+            return facts, expr.id
+        bound = facts.bindings.get(expr.id)
+        if bound is None or bound[1] is None:
+            return None
+        module, name = bound[0], bound[1]
+    elif isinstance(expr, ast.Attribute) and isinstance(expr.value, ast.Name):
+        bound = facts.bindings.get(expr.value.id)
+        if bound is None or bound[1] is not None:
+            return None
+        module, name = bound[0], expr.attr
+    else:
+        return None
+    loaded = load(facts, module)
+    return None if loaded is None else (loaded, name)
 
 
 def _iter_add_argument_calls(tree: ast.Module) -> Iterator[ast.Call]:

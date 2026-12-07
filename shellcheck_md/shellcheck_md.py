@@ -46,21 +46,17 @@ import stdio_utf8  # noqa: E402 - import follows the sys.path bootstrap above
 # children, because the kill reaches only the direct child.
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "bounded_run"))
 
-import bounded_run  # noqa: E402 - import follows the sys.path bootstrap above
-
 # nothing_examined is the shared library owning the one wording for "the exclude set
 # pruned every candidate, so this result verifies nothing", resolved from this file's
 # own location like stdio_utf8 above.
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "nothing_examined"))
-# venv_prune owns the name-independent "is this a virtualenv?" test (PEP 405's
-# pyvenv.cfg marker), resolved the same sibling way for src/markdown_selection: a
-# directory-name prune alone misses a virtualenv not named .venv, and its vendored READMEs
-# would be lifted for shellcheck.
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "venv_prune"))
-# argv_budget owns the command-line ceilings, the list2cmdline measurement and the splitter,
-# so the budget is derived per run from what is actually being launched, rather than
-# hardcoded here. Resolved the same sibling way.
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "argv_budget"))
+# Four more siblings, the same way: venv_prune (a virtualenv, by its PEP 405 marker) and
+# nested_checkout (a checkout's top, by its .git entry) keep a virtualenv's vendored READMEs
+# and a nested worktree's Markdown out of src/markdown_selection; argv_budget owns the
+# command-line ceilings and the splitter, so each budget is measured from what is launched;
+# shell_lint owns the SL004 bare-mktemp detector that src/fence_mktemp runs on each fence.
+for _lib in ("venv_prune", "nested_checkout", "argv_budget", "shell_lint"):
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent / _lib))
 # fence_findings and markdown_selection are this tool's own private modules, in its `src/`
 # dir, resolved from this file's location for the same reason as the
 # siblings above, one level down instead of up. fence_findings holds everything pure: what a
@@ -74,9 +70,11 @@ sys.path.insert(0, str(Path(__file__).resolve().parent / "src"))
 import argv_budget  # noqa: E402 - import follows the sys.path bootstrap above
 import argv_files_split  # noqa: E402 - import follows the sys.path bootstrap above
 import fence_findings  # noqa: E402 - import follows the sys.path bootstrap above
+import fence_mktemp  # noqa: E402 - import follows the sys.path bootstrap above
 import markdown_selection  # noqa: E402 - import follows the sys.path bootstrap above
 import nothing_examined  # noqa: E402 - import follows the sys.path bootstrap above
 import shellcheck_invocation  # noqa: E402 - import follows the sys.path bootstrap above
+import shellcheck_launch  # noqa: E402 - import follows the sys.path bootstrap above
 import shellcheck_scratch  # noqa: E402 - import follows the sys.path bootstrap above
 import terminal_safe_parser  # noqa: E402 - import follows the sys.path bootstrap above
 
@@ -144,17 +142,16 @@ def _run_shellcheck(
     """Run shellcheck in gcc format over `script_paths`; return (exit status, output).
 
     *script_paths* is one batch (see :func:`chunk_script_paths`), all in one folder with
-    one rc file, and *timeout* bounds this invocation alone. The output is stdout then stderr. Raises FileNotFoundError when the executable
-    cannot be found (or, on Windows, when the command line is too long, which arrives as
-    the same class and is told apart by ``winerror``), another ``OSError`` when it cannot
-    be started at all, and ``subprocess.TimeoutExpired`` after *timeout* seconds. The
-    caller maps all of them to the same exit-2 "could not run" rather than a false clean.
+    one rc file. *timeout* and a memory bound limit this invocation alone (see
+    ``shellcheck_launch``). The output is stdout then stderr. Raises FileNotFoundError when
+    the executable cannot be found (or, on Windows, when the command line is too long,
+    which arrives as the same class and is told apart by ``winerror``), another ``OSError``
+    when it cannot be started, ``subprocess.TimeoutExpired`` after *timeout* seconds, and
+    :class:`CouldNotRun` past the memory bound. The caller maps all of them to the same
+    exit-2 "could not run" rather than a false clean.
     """
-    completed = bounded_run.run_bounded(
-        build_shellcheck_args(shellcheck, script_paths),
-        timeout=timeout,
-    )
-    return completed.returncode, completed.stdout + completed.stderr
+    argv = build_shellcheck_args(shellcheck, script_paths)
+    return shellcheck_launch.run_shellcheck(argv, timeout)
 
 
 def _run_group(
@@ -192,7 +189,7 @@ def lint_markdown(
     shellcheck: str = DEFAULT_SHELLCHECK,
     timeout: float = DEFAULT_TIMEOUT_SECONDS,
 ) -> list[Finding]:
-    """Extract shell blocks from `md_files`, shellcheck them, return findings in order.
+    """Extract shell blocks from `md_files`, shellcheck and SL004-check them, in order.
 
     The generated scripts are grouped by the rc file nearest each Markdown file, each group
     in its own temporary folder beside a copy of that rc file (see ``shellcheck_scratch``),
@@ -213,7 +210,7 @@ def lint_markdown(
     blocks = read_shell_blocks(md_files, langs)
     if not blocks:
         return []
-    findings: list[Finding] = []
+    findings: list[Finding] = fence_mktemp.bare_mktemp_findings(blocks)  # SL004
     partial_tails: list[str] = []
     with shellcheck_scratch.scratch_directory() as tmpdir:
         # nearest_rcfile is looked up here, at call time, so a test can bound its walk.
@@ -317,11 +314,12 @@ _EPILOG = (
     "command-line ceiling requires, and --timeout-seconds bounds each of them, so "
     "a split run can take a multiple of it; exceeding it is the same "
     "could-not-run (exit 2) as a missing executable, never a clean result. "
-    "Exit codes: 0 = clean; 1 = shellcheck findings reported; 2 = untrusted "
+    "Each block also gets shell_lint's SL004 check (a mktemp given no template). "
+    "Exit codes: 0 = clean; 1 = findings reported; 2 = untrusted "
     "pyproject config ([tool.shellcheck_md] malformed or unreadable), a "
     "--files entry that is not a file, a Markdown file that cannot be read as UTF-8, "
     "a temporary script that cannot be written, or shellcheck could not be run or reached no verdict (missing, unable to start, "
-    "over the bound, or an exit status of 2 or more; the findings already reported are "
+    "over a time or memory bound, or an exit status of 2 or more; the findings already reported are "
     "printed first)."
 )
 

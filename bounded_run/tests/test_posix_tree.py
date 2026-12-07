@@ -1,7 +1,7 @@
-"""The POSIX tree kill in parts: the ps parser, the group walk, the frozen check and the loop.
+"""The POSIX tree kill in parts: the ps parser, the group walk, the frozen check, and the loop.
 
 All but the live ``ps`` test and the unkillable-``ps`` abandon test run on every host. The
-loop takes its signal call, its signal numbers and its process table as seams and treats the
+loop takes its signal call, its signal numbers, and its process table as seams and treats the
 numbers as opaque, so a recorder and scripted tables pin its order (freeze before walking, every stop before any kill) with no
 process at risk. The live nested-session test pins the real signals end to end.
 """

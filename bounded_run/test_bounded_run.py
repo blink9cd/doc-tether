@@ -35,7 +35,7 @@ class _FakeProc:
         # cannot distinguish kill-then-reread from reread-then-kill.
         self.call_log: list[str] = []
 
-    def communicate(  # noqa: A002 - `input` mirrors Popen's parameter name
+    def communicate(
         self, timeout: float | None = None, input: str | None = None
     ) -> tuple[str, str]:
         self.calls += 1
@@ -147,6 +147,17 @@ class RunBoundedTests(unittest.TestCase):
         )
         self.assertEqual(done.returncode, 0)
         self.assertIn("no stdin", done.stdout)
+
+    def test_refuses_non_finite_or_non_positive_timeout_before_spawning(self) -> None:
+        # Regression: NaN/inf/<=0 reached Popen first and could leave an orphaned child.
+        for bad in (0.0, -1.0, float("nan"), float("inf")):
+            with self.subTest(timeout=bad):
+                with self.assertRaises(ValueError):
+                    bounded_run.run_bounded([sys.executable, "-c", "pass"], timeout=bad)
+                with self.assertRaises(ValueError):
+                    bounded_run.run_bounded_bytes(
+                        [sys.executable, "-c", "pass"], timeout=bad
+                    )
 
     def test_does_not_leak_the_callers_stdin_to_the_child(self) -> None:
         # The EL9 failure this guards: `dnf` reads whatever stdin it inherits. A probe launched
@@ -332,7 +343,7 @@ class ArgvTypeTests(unittest.TestCase):
 _GRANDCHILD_LIFETIME = 20.0
 
 #: The exited-leader bound. The child exits as soon as the grandchild is started, but its
-#: interpreter start, imports and Popen must all come first (a kill that lands earlier leaves
+#: interpreter start, imports, and Popen must all come first (a kill that lands earlier leaves
 #: no grandchild to test), so the bound leaves a loaded machine room for them.
 _EXITED_LEADER_TIMEOUT = 3.0
 
@@ -429,13 +440,25 @@ _MIN_GROUPED_TESTS_BY_FILE = {
     "test_drain_interrupt.py": 6,
     "test_fixture_lifetime.py": 2,
     "test_inherit_stderr.py": 2,
-    "test_job_containment.py": 8,
+    "test_job_containment.py": 11,
     "test_kernel_job_api.py": 13,
     "test_live_registry.py": 11,
+    "test_memory_fail_closed.py": 18,
+    "test_memory_limit.py": 11,
+    "test_memory_readers.py": 26,
+    "test_memory_watchdog.py": 15,
     "test_nested_tree_kill.py": 1,
     "test_posix_tree.py": 29,
+    "test_root_unreadable.py": 10,
     "test_spawn_flags.py": 8,
     "test_spawn_window.py": 10,
+    "test_stream_bounded.py": 25,
+    "test_stream_deadline.py": 4,
+    "test_stream_kill_error.py": 3,
+    "test_stream_reap_order.py": 3,
+    "test_stream_tree.py": 5,
+    "test_tree_observer.py": 13,
+    "test_tree_walk_bound.py": 6,
 }
 
 

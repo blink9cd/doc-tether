@@ -65,8 +65,7 @@ from collections.abc import Sequence
 from pathlib import Path
 
 # stdio_utf8 is the shared stream-policy library in a sibling per-tool folder; resolve it
-# from this file's own location rather than the working directory, so moving the project
-# needs no edit here.
+# from this file's own location, so moving the project needs no edit here.
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "stdio_utf8"))
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "help_formatter"))
 
@@ -111,8 +110,7 @@ from clidoc_model import (  # noqa: E402,F401 - E402 follows the bootstrap; F401
     TargetError,
 )
 
-# Scope: the config read and the discovery walk. ConfigError, _read_source, _read_text,
-# _MD_SUFFIX, _PY_SUFFIX, discover_cli_files and read_config_excludes are all used below.
+# Scope: the config read, the discovery walk, and the follow into other modules.
 from clidoc_targets import (  # noqa: E402 - import follows the sys.path bootstrap above
     _MD_SUFFIX,
     _PY_SUFFIX,
@@ -120,17 +118,21 @@ from clidoc_targets import (  # noqa: E402 - import follows the sys.path bootstr
     _read_text,
     ConfigError,
     ConfigSwitches,
+    FactsCache,
     discover_cli_files,
+    followed_trees,
     parse_source,
+    parser_predicate,
     read_config_excludes,
     read_config_switches,
 )
 
-# The AST reader. None is called here: every name is a re-export for the suites.
+# The AST reader: the predicate type and default are used here; the rest are re-exports.
 from clidoc_astcli import (  # noqa: E402,F401 - E402 follows the bootstrap; F401 are re-exports
     _int_constants,
     argument_group_titles,
     _is_sys_exit,
+    ParserPredicate,
     ast_exit_codes,
     cli_options_from_ast,
     help_literal_text,
@@ -250,16 +252,18 @@ def analyze_file(
     allow_missing_doc: bool = False,
     run_help: bool = False,
     check_positionals: bool = False,
+    is_parser: ParserPredicate = names_argument_parser,
+    followed: Sequence[ast.Module] = (),
 ) -> list[Finding]:
     """Run the checks over one CLI file and return the combined findings.
 
-    Check D runs only with ``check_positionals``; Check B executes the target (through
-    *render_help*) only with ``run_help``.
+    Check D runs only with ``check_positionals``; Check B runs *render_help* only with
+    ``run_help``. *is_parser* is discovery's predicate; *followed*, ``followed_trees``.
     """
     findings = check_hardcoded_defaults(tree, py_path)
     if check_positionals:
         findings.extend(check_positional_arguments(tree, py_path))
-    findings.extend(check_floor(tree, py_path, md_path, md_text))
+    findings.extend(check_floor(tree, py_path, md_path, md_text, is_parser=is_parser))
     findings.extend(
         check_md_mirror(
             py_path,
@@ -270,6 +274,7 @@ def analyze_file(
             python=python,
             allow_missing_doc=allow_missing_doc,
             run_help=run_help,
+            followed=followed,
         )
     )
     return findings
@@ -376,8 +381,10 @@ def _analyze_targets(
     else the sibling ``<name>.md``.
     """
     results: dict[Path, list[Finding]] = {}
+    cache: FactsCache = {}  # one facts cache for the run, as discovery keeps per walk
     for py_path in targets:
         tree = parse_source(py_path, _read_source)
+        is_parser = parser_predicate(py_path, _read_source, tree=tree, cache=cache)
         md_path = doc if doc is not None else py_path.with_suffix(_MD_SUFFIX)
         md_text = _read_doc(md_path) if md_path.is_file() else None
         results[py_path] = analyze_file(
@@ -390,6 +397,8 @@ def _analyze_targets(
             allow_missing_doc=allow_missing_doc,
             run_help=switches.run_help,
             check_positionals=switches.check_positionals,
+            is_parser=is_parser,
+            followed=followed_trees(py_path, _read_source, cache=cache),
         )
     return results
 
