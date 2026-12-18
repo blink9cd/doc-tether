@@ -80,6 +80,15 @@ GIT_TIMEOUT_CODE = 124
 # reachable without breaking a real git.
 RunGitFn = Callable[[list[str], Path, float], tuple[int, bytes]]
 
+#: Prefix disabling fsmonitor hooks so untrusted .git/config cannot run commands.
+_GIT_SAFE_PREFIX = (
+    "git",
+    "-c",
+    "core.fsmonitor=",
+    "-c",
+    "core.useBuiltinFSMonitor=false",
+)
+
 #: The enumeration. Each flag is load-bearing; see the module docstring. A tuple, not a
 #: list: a module-level constant nothing mutates says so in its type.
 _LS_FILES_ARGS = (
@@ -104,7 +113,9 @@ def run_git(args: list[str], cwd: Path, timeout: float) -> tuple[int, bytes]:
     cause for whoever reads a failure, they do not change the outcome.
     """
     try:
-        proc = bounded_run.run_bounded_bytes(["git", *args], timeout=timeout, cwd=cwd)
+        proc = bounded_run.run_bounded_bytes(
+            [*_GIT_SAFE_PREFIX, *args], timeout=timeout, cwd=cwd
+        )
     # Each handler carries its own exclusion rather than the function carrying one: the
     # body above runs for real in every case that drives a real repository, so an edit
     # to it stays measured. Only these two clauses are unreachable with a real git, and

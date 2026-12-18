@@ -31,7 +31,7 @@ python shell_lint.py --path <file|dir> [--exclude PATH ...] [--include-ignored]
 
 | Option | Required | Default | Meaning |
 | --- | --- | --- | --- |
-| `--path <file\|dir>` | yes | — | A shell script file, or a directory to walk for shell scripts. |
+| `--path <file\|dir>` | yes | none | A shell script file, or a directory to walk for shell scripts. |
 | `--exclude <path>` | no (repeatable) | none | A file/dir to skip while walking. Ignored when `--path` is itself a file (an explicitly-named file is always linted). |
 | `--include-ignored` | no | off | Lint VCS-ignored scripts too, restoring the pre-policy walk. See [VCS-ignored files](#vcs-ignored-files-are-not-part-of-the-deliverable). |
 | `--shellcheck <name>` | no | `shellcheck` | The `shellcheck` executable: a name on `PATH` or a full path. |

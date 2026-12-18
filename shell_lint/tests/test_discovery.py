@@ -243,7 +243,9 @@ class TestIgnoredFiles(unittest.TestCase):
     def _linted_names(self, *extra: str) -> tuple[int, str, set[str]]:
         """Run main over the fixture; return (exit, output, the basenames handed over)."""
         out, err = io.StringIO(), io.StringIO()
-        with mock.patch.object(shell_lint, "_run_shellcheck", return_value="") as fake:
+        with mock.patch.object(
+            shell_lint, "_run_shellcheck", return_value=(0, "")
+        ) as fake:
             with redirect_stdout(out), redirect_stderr(err):
                 code = shell_lint.main(["--path", str(self.root), *extra])
             # args[1] is the 'paths' positional handed to _run_shellcheck.

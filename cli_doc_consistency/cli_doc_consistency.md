@@ -15,15 +15,15 @@ it cannot read with confidence is advisory, not gating.
 **Prerequisites:** Python 3.11+ (its config reader imports the stdlib `tomllib`); no
 third-party packages.
 
-**Security: it can execute the code it checks, and the scanned tree can ask it to.**
-Its checks read source with the AST. `--run-help`, or `run_help = true` in the config,
-adds one step that runs `<python> <tool> --help` for each discovered CLI, with the
-tool's folder as the working directory, to read the live defaults; that executes the
-tool's module-level code and whatever its `--help` path runs. The config is the nearest
-`pyproject.toml` at or above `--path`, which normally sits inside the tree being
-scanned, so a tree you did not write can turn execution on by itself. To scan a tree
-you do not trust, pass `--no-run-help`: it beats both `--run-help` and the config key,
-and with it nothing under `--path` is executed.
+**Security: it executes the code it checks only when you pass `--run-help`.**
+Its checks read source with the AST. `--run-help` adds one step that runs
+`<python> <tool> --help` for each discovered CLI, with the tool's folder as the working
+directory, a scrubbed environment allowlist, and a memory bound, to read the live
+defaults; that executes the tool's module-level code and whatever its `--help` path runs.
+A `pyproject.toml` in the scanned tree cannot turn execution on by itself: `run_help =
+true` is validated as a boolean but requires the explicit `--run-help` flag on the
+command line. `--no-run-help` remains accepted for explicit refusal and cannot be
+combined with `--run-help`.
 
 ## The four checks
 
@@ -228,8 +228,8 @@ python cli_doc_consistency.py --path PATH [--exclude PATH ...] [--json] [--allow
 | `--json` | no | off | Emit a machine-readable JSON report. |
 | `--allow-missing-doc` | no | off | Downgrade a missing companion `.md` from gating to advisory. |
 | `--doc PATH` | no | none | The doc to check instead of the sibling `<name>.md` (a README, say). Needs `--path` to name one CLI file: with a directory it exits `2`, and so does a `--doc` that does not exist. |
-| `--run-help` | no | off | Executes `<python> <tool> --help` to compare documented defaults (see the security note above). Also on with `run_help = true`, which the scanned tree's own config can set. |
-| `--no-run-help` | no | off | Never execute the target: beats `--run-help` and `run_help = true`, so it is how to scan a tree you do not trust. Cannot be combined with `--run-help`. |
+| `--run-help` | no | off | Executes `<python> <tool> --help` with a scrubbed environment and a memory bound to compare documented defaults (see the security note above). Required explicitly; `pyproject.toml` cannot enable execution alone. |
+| `--no-run-help` | no | off | Never execute the target. Retained for explicit refusal; cannot be combined with `--run-help`. |
 | `--check-positionals` | no | off | Run Check D (no positional CLI arguments). Also on with `check_positionals = true`. |
 
 `--help` derives each shown default from its live `default=`, through `help_formatter`'s
@@ -248,7 +248,7 @@ nested project's pyproject replaces the root's table, it does not add to it). It
 | Key | Type | Meaning |
 | --- | --- | --- |
 | `exclude` | list of paths | Standing exclusions, relative to that file's directory, unioned with any `--exclude`. A directory walk skips them; an explicitly named file is always analyzed. |
-| `run_help` | boolean | `true` turns `--run-help` on: each CLI's `--help` is executed. Because this file sits in the scanned tree, `--no-run-help` overrides it. |
+| `run_help` | boolean | Validated as a TOML boolean, but does not enable execution on its own because this file sits in the scanned tree. Pass `--run-help` explicitly on the command line to execute each CLI's `--help`. |
 | `check_positionals` | boolean | `true` turns `--check-positionals` on. |
 
 A flag turns its switch on even where the key is absent or `false`. `--no-run-help` is

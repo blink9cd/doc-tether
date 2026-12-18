@@ -28,13 +28,9 @@
 #
 # The default args never execute the code being checked. The check reads each CLI's
 # source; --run-help would run each CLI's --help to compare the defaults its doc states,
-# and run_help = true in [tool.cli_doc_consistency] turns that on from the nearest
-# pyproject.toml at or above --path, which is the checked tree's own or an ancestor's. A
-# pre-commit run checks whatever a commit or a pull request brings, so --no-run-help is in
-# the default args and beats that key: nothing runs, whatever the tree's config says. To
-# compare live defaults, write your own args (pre-commit replaces the default args, so
-# leaving --no-run-help out of them lets the key or --run-help apply), and do not then run
-# the hook on pull requests you do not trust.
+# with a scrubbed environment and a memory bound. A pyproject.toml setting run_help = true
+# is validated as a boolean but never enables execution without an explicit --run-help
+# flag; --no-run-help remains in the default args for explicit refusal.
 - id: cli-doc-consistency
   name: cli-doc-consistency
   description: Check that each argparse command-line tool's doc matches its options.

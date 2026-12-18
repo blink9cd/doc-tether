@@ -121,10 +121,14 @@ find_bare_mktemp = mktemp_check.find_bare_mktemp
 is_bare_mktemp = mktemp_check.is_bare_mktemp
 
 GCC_FORMAT_FLAG = shellcheck_argv.GCC_FORMAT_FLAG
+MEMORY_LIMIT_BYTES = shellcheck_argv.MEMORY_LIMIT_BYTES
 WINERROR_COMMAND_LINE_TOO_LONG = shellcheck_argv.WINERROR_COMMAND_LINE_TOO_LONG
+CouldNotRun = shellcheck_argv.CouldNotRun
 build_shellcheck_args = shellcheck_argv.build_shellcheck_args
 chunk_shell_paths = shellcheck_argv.chunk_shell_paths
 could_not_run_message = shellcheck_argv.could_not_run_message
+judge_batch = shellcheck_argv.judge_batch
+memory_limit_for = shellcheck_argv.memory_limit_for
 
 LOGGER = logging.getLogger(__name__)
 
@@ -187,21 +191,21 @@ def read_config_excludes(
 
 def _run_shellcheck(  # pragma: no cover - real subprocess seam, faked in tests
     shellcheck: str, paths: Sequence[Path], timeout: float
-) -> str:
-    """Run shellcheck in gcc format over *paths*; return its combined output.
+) -> tuple[int, str]:
+    """Run shellcheck in gcc format over *paths*; return (returncode, combined output).
 
     *paths* is ONE batch (see :func:`chunk_shell_paths`), and *timeout* bounds this
-    invocation alone. Raises FileNotFoundError when the executable cannot be found -- or,
-    on Windows, when the command line is too long, which arrives as the same class and is
-    told apart by ``winerror`` -- and ``subprocess.TimeoutExpired`` after *timeout*
-    seconds. The caller maps all of them to the same exit-2 "could not run" rather than a
-    false-clean.
+    invocation alone. Also enforces a memory limit on macOS and Linux. Raises
+    FileNotFoundError when the executable cannot be found (or WinError 206 on Windows),
+    ``subprocess.TimeoutExpired``, ``bounded_run.MemoryLimitExceeded``, or
+    ``bounded_run.MemoryWatchFailed``. The caller maps all of them to exit 2.
     """
     completed = bounded_run.run_bounded(
         build_shellcheck_args(shellcheck, paths),
         timeout=timeout,
+        memory_limit=memory_limit_for(sys.platform),
     )
-    return completed.stdout + completed.stderr
+    return completed.returncode, completed.stdout + completed.stderr
 
 
 def format_findings(
@@ -263,14 +267,17 @@ def lint_paths(
     for batch in chunk_shell_paths(
         paths, shellcheck=shellcheck, limit=argv_budget.argv_limit_for(shellcheck)
     ):
-        output = _run_shellcheck(shellcheck, batch, timeout)
+        returncode, output = _run_shellcheck(shellcheck, batch, timeout)
         # Parsed per batch rather than over one concatenated blob: an output not ending in
         # a newline would otherwise weld its last line onto the next batch's first, and
         # the welded line then matches no pattern, losing BOTH findings.
-        for line in output.splitlines():
-            finding = parse_shellcheck_line(line)
-            if finding is not None:
-                findings.append(finding)
+        batch_findings = [
+            finding
+            for line in output.splitlines()
+            if (finding := parse_shellcheck_line(line)) is not None
+        ]
+        judge_batch(returncode, output, len(batch_findings))
+        findings.extend(batch_findings)
     return findings
 
 
@@ -451,6 +458,23 @@ def main(argv: Sequence[str] | None = None) -> int:
             "killed; it never finished linting, so this is a could-not-run",
             file=sys.stderr,
         )
+        return 2
+    except bounded_run.MemoryLimitExceeded as exc:
+        print(
+            f"ERROR: shellcheck passed its memory bound of {exc.limit} bytes and was "
+            "killed; it reached no verdict, so this is a could-not-run",
+            file=sys.stderr,
+        )
+        return 2
+    except bounded_run.MemoryWatchFailed as exc:
+        print(
+            f"ERROR: shellcheck was killed because its memory bound of {exc.limit} bytes "
+            "could not be watched; it reached no verdict, so this is a could-not-run",
+            file=sys.stderr,
+        )
+        return 2
+    except CouldNotRun as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
         return 2
     # The second finding source. shellcheck knows nothing about a script that must be
     # SOURCED rather than executed, so those checks are this tool's own; they reach

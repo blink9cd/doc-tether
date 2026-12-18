@@ -44,7 +44,7 @@ class TestMain(unittest.TestCase):
     def test_clean(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             path = self._make_script(tmp)
-            with mock.patch.object(shell_lint, "_run_shellcheck", return_value=""):
+            with mock.patch.object(shell_lint, "_run_shellcheck", return_value=(0, "")):
                 code, out, _ = self._run(["--path", str(path)])
         self.assertEqual(code, 0)
         self.assertIn("0 finding(s).", out)
@@ -53,7 +53,9 @@ class TestMain(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             path = self._make_script(tmp)
             output = f"{path}:1:6: warning: Double quote. [SC2086]\n"
-            with mock.patch.object(shell_lint, "_run_shellcheck", return_value=output):
+            with mock.patch.object(
+                shell_lint, "_run_shellcheck", return_value=(1, output)
+            ):
                 code, out, _ = self._run(["--path", str(path)])
         self.assertEqual(code, 1)
         self.assertIn("SC2086", out)
@@ -61,7 +63,7 @@ class TestMain(unittest.TestCase):
     def test_json_mode(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             path = self._make_script(tmp)
-            with mock.patch.object(shell_lint, "_run_shellcheck", return_value=""):
+            with mock.patch.object(shell_lint, "_run_shellcheck", return_value=(0, "")):
                 code, out, _ = self._run(["--path", str(path), "--json"])
         self.assertEqual(code, 0)
         self.assertEqual(json.loads(out), [])
@@ -94,7 +96,7 @@ class TestMain(unittest.TestCase):
             self._make_script(tmp, "a.sh")
             self._make_script(tmp, "skip.sh")
             with mock.patch.object(
-                shell_lint, "_run_shellcheck", return_value=""
+                shell_lint, "_run_shellcheck", return_value=(0, "")
             ) as fake:
                 code, _, _ = self._run(
                     ["--path", str(root), "--exclude", str(root / "skip.sh")]

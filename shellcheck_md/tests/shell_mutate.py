@@ -1,7 +1,7 @@
 """Shell-script mutators for stressing ShellCheck: nesting, heredocs, quotes, token splices.
 
 Not a test module (its name does not match ``test_*.py``), so discovery never loads it.
-It is the caller-side half of a native stress campaign: ``native_stress`` mutates bytes
+It is the caller-side half of a stress campaign: a byte-level harness mutates bytes
 blindly (truncation, bit flips, tiling), which mostly yields text ShellCheck rejects at its
 first token. These mutators keep the input shaped like shell and push it toward what a
 shell parser finds hard: constructs nested thousands deep, a heredoc filling the size
@@ -14,7 +14,7 @@ Every mutator is a pure function of ``(data, rng, limit)``: the same bytes, an r
 same state and the same limit give the same output, so a campaign replays byte for byte.
 None raises on any input, and none returns more than ``limit`` bytes (nothing at all for a
 limit of zero or less). ``campaign_mutators`` binds them into the ``bytes -> bytes`` form
-``run_campaign`` takes, seeding each call's rng from the campaign seed, the mutator's name and
+the harness takes, seeding each call's rng from the campaign seed, the mutator's name, and
 the input itself.
 """
 
@@ -189,9 +189,9 @@ def _bind(name: str, rng_seed: int, limit: int) -> Callable[[bytes], bytes]:
 
 
 def campaign_mutators(rng_seed: int, limit: int) -> dict[str, Callable[[bytes], bytes]]:
-    """Every mutator in the form ``run_campaign(extra_mutators=...)`` takes.
+    """Every mutator in the ``bytes -> bytes`` form an extra-mutators mapping takes.
 
-    *limit* should be the campaign's ``max_input_bytes``: ``native_stress`` clips each
+    *limit* should match the campaign's input-size cap: the harness clips each
     mutation to it anyway, and building past it only spends memory.
     """
     return {name: _bind(name, rng_seed, limit) for name in MUTATORS}

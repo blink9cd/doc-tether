@@ -92,7 +92,7 @@ class TestSourcedScriptsThroughMain(unittest.TestCase):
         """A marker-free tree is clean (self-skips without findings)."""
         with TemporaryDirectory() as tmp:
             path = self._write(tmp, "a.sh", "set -euo pipefail\nexit 1\n")
-            with mock.patch.object(shell_lint, "_run_shellcheck", return_value=""):
+            with mock.patch.object(shell_lint, "_run_shellcheck", return_value=(0, "")):
                 exit_code, out, _ = self._run(["--path", str(path)])
         self.assertEqual(exit_code, 0)
         self.assertNotIn("SL0", out)
@@ -102,7 +102,7 @@ class TestSourcedScriptsThroughMain(unittest.TestCase):
             path = self._write(
                 tmp, "a.sh", "# sourced-script\nset -euo pipefail\nexit 1\n"
             )
-            with mock.patch.object(shell_lint, "_run_shellcheck", return_value=""):
+            with mock.patch.object(shell_lint, "_run_shellcheck", return_value=(0, "")):
                 exit_code, out, _ = self._run(["--path", str(path)])
         self.assertEqual(exit_code, 1)
         for finding_id in ("SL001", "SL002", "SL003"):
@@ -112,7 +112,7 @@ class TestSourcedScriptsThroughMain(unittest.TestCase):
         body = MARKER_LINE + GUARD_LINE + "f() { return 1; }\n"
         with TemporaryDirectory() as tmp:
             path = self._write(tmp, "a.sh", body)
-            with mock.patch.object(shell_lint, "_run_shellcheck", return_value=""):
+            with mock.patch.object(shell_lint, "_run_shellcheck", return_value=(0, "")):
                 exit_code, out, _ = self._run(["--path", str(path)])
         self.assertEqual(exit_code, 0)
         self.assertIn("0 finding(s).", out)
@@ -122,7 +122,7 @@ class TestSourcedScriptsThroughMain(unittest.TestCase):
             path = self._write(tmp, "a.sh", "# sourced-script\nexit 1\n")
             shellcheck_out = f"{path}:1:1: note: Shebang missing. [SC2148]\n"
             with mock.patch.object(
-                shell_lint, "_run_shellcheck", return_value=shellcheck_out
+                shell_lint, "_run_shellcheck", return_value=(1, shellcheck_out)
             ):
                 exit_code, out, _ = self._run(["--path", str(path)])
         self.assertEqual(exit_code, 1)
@@ -132,7 +132,7 @@ class TestSourcedScriptsThroughMain(unittest.TestCase):
     def test_json_includes_native_findings(self) -> None:
         with TemporaryDirectory() as tmp:
             path = self._write(tmp, "a.sh", "# sourced-script\nexit 1\n")
-            with mock.patch.object(shell_lint, "_run_shellcheck", return_value=""):
+            with mock.patch.object(shell_lint, "_run_shellcheck", return_value=(0, "")):
                 exit_code, out, _ = self._run(["--path", str(path), "--json"])
         self.assertEqual(exit_code, 1)
         self.assertEqual({item["code"] for item in json.loads(out)}, {"SL001", "SL003"})

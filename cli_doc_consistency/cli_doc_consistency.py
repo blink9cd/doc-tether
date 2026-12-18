@@ -31,14 +31,12 @@ doc ``--doc`` names (a README, say).
   argument that is a keyword or a non-literal (a variable/expr) cannot be proven
   positional and is skipped.
 
-**Execution.** ``--run-help`` (or ``run_help = true`` in
-``[tool.cli_doc_consistency]``) runs ``<python> <tool> --help`` for each CLI to compare
-documented defaults; without it every defaults comparison is skipped, and one advisory
-per doc says so. That config is read from the nearest ``pyproject.toml`` above
-``--path``, which is inside the scanned tree, so an untrusted tree can turn execution
-on by itself: ``--no-run-help`` beats both the flag and the key, and is how to scan a
-tree you do not trust. ``--check-positionals`` / ``check_positionals = true`` turns
-Check D on; that flag cannot turn the key off.
+**Execution.** ``--run-help`` runs ``<python> <tool> --help`` for each CLI with a scrubbed
+environment and a memory bound to compare documented defaults; without it every defaults
+comparison is skipped, and one advisory per doc says so. A scanned tree's
+``pyproject.toml`` cannot enable execution on its own: ``run_help = true`` is validated as
+a boolean but ignored unless ``--run-help`` is passed on the command line.
+``--check-positionals`` / ``check_positionals = true`` turns Check D on.
 
 A discovered CLI that ships without its companion ``<name>.md`` is a *gating*
 Check-B finding (pass ``--allow-missing-doc`` to downgrade it to advisory).
@@ -199,6 +197,7 @@ from clidoc_report import (  # noqa: E402,F401 - E402 follows the bootstrap; F40
     _verdict_name,
     format_report,
 )
+from clidoc_render import help_memory_limit, scrubbed_help_env  # noqa: E402 - bootstrap
 
 
 # Per-call timeout for the live --help render, so a hung tool cannot wedge the gate.
@@ -220,7 +219,7 @@ def _failed_render(returncode: int, stderr: str) -> RenderFailure:
 def _render_help(tool_path: Path, python: str) -> str | RenderFailure:
     """Run ``<python> <tool_path> --help`` and return its stdout, or why it failed.
 
-    This executes the target, which is why only ``--run-help`` / ``run_help`` reaches it.
+    This executes the target, which is why only explicit ``--run-help`` reaches it.
 
     A missing interpreter, an import error in the tool, or a timeout all yield a
     :class:`RenderFailure` so Check B falls back to the source's literal defaults, and
@@ -233,6 +232,8 @@ def _render_help(tool_path: Path, python: str) -> str | RenderFailure:
             [python, str(tool_path.resolve()), "--help"],
             timeout=_HELP_TIMEOUT_SECONDS,
             cwd=str(tool_path.parent),
+            env=scrubbed_help_env(),
+            memory_limit=help_memory_limit(),
         )
     except (OSError, subprocess.SubprocessError) as exc:
         return RenderFailure(f"could not run: {_ascii_line(type(exc).__name__)}")
@@ -298,14 +299,13 @@ def build_parser() -> argparse.ArgumentParser:
             "tables and pasted --help blocks mirror the parser's options, read from "
             "the AST; a missing companion doc gates unless --allow-missing-doc is "
             "passed), and Check C (stated floor vs version-gated imports). Two "
-            "opt-ins, each a flag or a [tool.cli_doc_consistency] key: --run-help / "
-            "run_help executes '<python> <tool> --help' to compare documented "
-            "defaults. That config is the nearest pyproject.toml above --path, so the "
-            "scanned tree's own config can turn execution on: scan a tree you do not "
-            "trust with --no-run-help, which beats both. --check-positionals / "
-            "check_positionals adds Check D (no positional CLI arguments). The "
-            "nearest pyproject.toml at or above --path supplies that table, whose "
-            "exclude is unioned with any --exclude. Exit codes: 0 = clean, 1 = a "
+            "opt-ins: --run-help executes '<python> <tool> --help' with a scrubbed "
+            "environment and a memory bound to compare documented defaults (a "
+            "pyproject.toml cannot enable execution without the explicit flag). "
+            "--check-positionals / check_positionals adds Check D (no positional CLI "
+            "arguments). The nearest pyproject.toml at or above --path supplies "
+            "[tool.cli_doc_consistency], whose exclude is unioned with any --exclude. "
+            "Exit codes: 0 = clean, 1 = a "
             "gating finding, 2 = could not run (bad --path or --doc, or malformed "
             "config)."
         ),
@@ -348,7 +348,7 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         default=None,
         help="Execute '<python> <tool> --help' to compare documented defaults "
-        "(also on with run_help = true in the config).",
+        "(required explicitly; pyproject.toml cannot enable execution alone).",
     )
     execution.add_argument(
         "--no-run-help",
@@ -441,17 +441,15 @@ def _usage_error(path: Path, doc: str | None) -> str | None:
 
 
 def _effective_switches(args: argparse.Namespace, path: Path) -> ConfigSwitches:
-    """The config's opt-ins, each also turned on by its flag; ``--no-run-help`` beats both.
+    """Resolve effective opt-ins from *args* and the nearest pyproject above *path*.
 
-    The config is the nearest pyproject above ``--path``, which sits inside the scanned
-    tree, so that tree can switch execution on by itself. ``--no-run-help`` is the
-    caller's override that the tree cannot undo.
-
-    Raises :class:`ConfigError` on a malformed config, as the exclude read does.
+    ``run_help`` requires an explicit ``--run-help`` flag so a scanned tree's
+    ``pyproject.toml`` cannot trigger code execution on its own. ``config.run_help`` is
+    still read and validated as a boolean by :func:`read_config_switches`.
     """
     config = read_config_switches(path)
     return ConfigSwitches(
-        run_help=not args.no_run_help and (config.run_help or bool(args.run_help)),
+        run_help=bool(args.run_help),
         check_positionals=config.check_positionals or bool(args.check_positionals),
     )
 

@@ -58,14 +58,14 @@ class NoteTest(unittest.TestCase):
     """The words themselves, single-sourced so the gates using them cannot drift apart."""
 
     def test_no_note_when_nothing_hidden(self) -> None:
-        self.assertIsNone(nothing_examined.note(0, noun="file", table="python_lint"))
+        self.assertIsNone(nothing_examined.note(0, noun="file", table="example_lint"))
 
     def test_note_names_count_noun_table_and_flag(self) -> None:
-        line = nothing_examined.note(94, noun="doc", table="claim_check")
+        line = nothing_examined.note(94, noun="doc", table="doc_check")
         assert line is not None  # for mypy: assertIsNotNone does not narrow
         self.assertIn("NOTHING EXAMINED", line)
         self.assertIn("all 94 candidate doc(s)", line)
-        self.assertIn("[tool.claim_check] exclude", line)
+        self.assertIn("[tool.doc_check] exclude", line)
         self.assertIn("--path", line)  # the default target flag
         self.assertIn("verifies nothing", line)
 
@@ -73,7 +73,7 @@ class NoteTest(unittest.TestCase):
         """A gate may take --folder or, as shellcheck_md does, --root, so the line must
         be able to name the option the reader actually passed."""
         folder = nothing_examined.note(
-            2, noun="file", table="pii_scan", flag="--folder"
+            2, noun="file", table="secret_scan", flag="--folder"
         )
         root = nothing_examined.note(
             2, noun="file", table="shellcheck_md", flag="--root"

@@ -2,6 +2,21 @@
 
 Notable changes to this project, newest first.
 
+## 0.4.1 - 2026-12-17
+
+### Added
+
+- Bundled `bounded_run`: `cpu_observer` reports the child's CPU seconds from its reap.
+
+### Fixed
+
+- Bundled `bounded_run`: the reap hook holds no reference back to its `Popen` instance.
+
+### Documentation
+
+- Added sample output, a GitHub Actions workflow snippet, and a `LICENSE` link to
+  `README.md`.
+
 ## 0.4.0 - 2026-12-07
 
 ### Added

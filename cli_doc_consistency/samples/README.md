@@ -48,7 +48,7 @@ CLI_DOC_CONSISTENCY FINAL RESULT: FAIL
 
 `--format` is missing from the pasted block: that finding comes from the AST and needs
 nothing executed. The `--limit` default is caught only because `--run-help` runs
-`readme_tool.py --help` to read the real default. Where the nearest `pyproject.toml`
-sets `run_help = true`, the run executes it with or without the flag. Swap
-`--run-help` for `--no-run-help` and nothing is executed: the `--limit`
+`readme_tool.py --help` to read the real default. A `pyproject.toml` setting
+`run_help = true` cannot enable execution without the explicit `--run-help` flag. Drop
+`--run-help` (or pass `--no-run-help`) and nothing is executed: the `--limit`
 finding becomes one advisory saying the defaults were not checked.

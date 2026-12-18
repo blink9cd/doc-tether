@@ -435,6 +435,7 @@ _TESTS = Path(__file__).resolve().parent / "tests"
 #: Per-file floors. A test deleted from a grouped suite drops its file below its floor and fails
 #: here, rather than the suite shrinking unnoticed. Raise a floor when adding tests.
 _MIN_GROUPED_TESTS_BY_FILE = {
+    "test_cpu_observer.py": 13,
     "test_drain_clock.py": 15,
     "test_drain_entry_window.py": 3,
     "test_drain_interrupt.py": 6,

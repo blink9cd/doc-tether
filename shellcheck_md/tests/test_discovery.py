@@ -312,7 +312,7 @@ class NestedCheckoutPruneTest(unittest.TestCase):
 
     A session worktree sits inside the primary checkout at ``.claude/worktrees/<name>``
     with a ``.git`` FILE at its top. Linted from the primary's root, its Markdown would be
-    lifted as this tree's own (toolkit 171). This gate globs and then filters, so the
+    lifted as this tree's own. This gate globs and then filters, so the
     check is the ancestor form.
     """
 

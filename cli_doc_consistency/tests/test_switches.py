@@ -200,12 +200,13 @@ class MainSwitchesTest(unittest.TestCase):
         render.assert_called_once()
         self.assertEqual(code, 0)
 
-    def test_run_help_config_renders(self) -> None:
+    def test_run_help_config_does_not_render_without_flag(self) -> None:
         root = self._tool_dir("[tool.cli_doc_consistency]\nrun_help = true\n")
         with mock.patch.object(mod, "_render_help", return_value=None) as render:
-            code, _o, _e = self._run(["--path", str(root / "tool.py")])
-        render.assert_called_once()
+            code, out, _e = self._run(["--path", str(root / "tool.py")])
+        render.assert_not_called()
         self.assertEqual(code, 0)
+        self.assertIn("--run-help", out)
 
     def test_check_positionals_flag_gates(self) -> None:
         root = self._tool_dir()

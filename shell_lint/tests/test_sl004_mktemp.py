@@ -228,7 +228,7 @@ class TestMainReportsSl004(unittest.TestCase):
             )
             out = io.StringIO()
             with (
-                mock.patch.object(shell_lint, "_run_shellcheck", return_value=""),
+                mock.patch.object(shell_lint, "_run_shellcheck", return_value=(0, "")),
                 redirect_stdout(out),
             ):
                 code = shell_lint.main(["--path", str(script), "--include-ignored"])

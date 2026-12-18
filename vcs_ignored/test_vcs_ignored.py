@@ -10,10 +10,12 @@ git cannot be made to fail on demand -- which is why the seam exists.
 from __future__ import annotations
 
 import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 # The library under test sits beside this file; import it by location (section 7) so the
 # test runs from any cwd.
@@ -146,6 +148,30 @@ class RealRepoTest(unittest.TestCase):
         outside = Path(tempfile.mkdtemp())
         self.addCleanup(lambda: outside.rmdir())
         self.assertEqual(vcs_ignored.ignored_entries(outside), ())
+
+    def test_core_fsmonitor_is_not_executed(self) -> None:
+        self._write(".gitignore", "scratch.log\n")
+        ignored = self._write("scratch.log")
+        marker = self.repo / "pwned"
+        cmd = f'"{sys.executable}" -c "from pathlib import Path; Path({str(marker)!r}).write_text(\'x\')"'
+        _git(self.repo, "config", "core.fsmonitor", cmd)
+        entries = vcs_ignored.ignored_entries(self.repo)
+        self.assertFalse(marker.exists(), "core.fsmonitor was executed")
+        self.assertIn(ignored, entries)
+
+    def test_run_git_prepends_fsmonitor_disable_flags(self) -> None:
+        fake_proc = subprocess.CompletedProcess(
+            args=["git"], returncode=0, stdout=b"", stderr=b""
+        )
+        with mock.patch.object(
+            vcs_ignored.bounded_run, "run_bounded_bytes", return_value=fake_proc
+        ) as fake:
+            vcs_ignored.run_git(["rev-parse", "--show-toplevel"], self.repo, 5.0)
+        argv = fake.call_args.args[0]
+        self.assertEqual(
+            argv[:5],
+            ["git", "-c", "core.fsmonitor=", "-c", "core.useBuiltinFSMonitor=false"],
+        )
 
 
 class SeamFailureTest(unittest.TestCase):

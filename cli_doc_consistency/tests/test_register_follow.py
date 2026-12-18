@@ -117,7 +117,7 @@ class _TreeCase(unittest.TestCase):
 
 
 class RegisterChainTest(_TreeCase):
-    """The camsplit shape: entry -> registration module -> command modules."""
+    """Three-tier layout: entry -> registration module -> command modules."""
 
     def _files(self, doc: str) -> dict[str, str]:
         return {

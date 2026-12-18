@@ -8,6 +8,8 @@ bound whose expiry is a could-not-run rather than a clean result.
 from __future__ import annotations
 
 import io
+import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -19,6 +21,7 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import shell_lint  # noqa: E402 - import follows the sys.path bootstrap above
+import bounded_run  # noqa: E402 - reached via shell_lint's sys.path bootstrap
 
 
 class TestLintPaths(unittest.TestCase):
@@ -36,7 +39,7 @@ class TestLintPaths(unittest.TestCase):
             "a.sh:2:3: error: msg two [SC1009]\n"
         )
         with mock.patch.object(
-            shell_lint, "_run_shellcheck", return_value=output
+            shell_lint, "_run_shellcheck", return_value=(1, output)
         ) as fake:
             findings = shell_lint.lint_paths([Path("a.sh")], shellcheck="shellcheck")
         self.assertEqual([f.code for f in findings], ["SC2086", "SC1009"])
@@ -85,12 +88,16 @@ class TestTimeoutBound(unittest.TestCase):
         return code, out.getvalue(), err.getvalue()
 
     def test_default_bound_reaches_the_seam(self) -> None:
-        with mock.patch.object(shell_lint, "_run_shellcheck", return_value="") as fake:
+        with mock.patch.object(
+            shell_lint, "_run_shellcheck", return_value=(0, "")
+        ) as fake:
             shell_lint.lint_paths([Path("a.sh")])
         self.assertEqual(fake.call_args.args[2], shell_lint.DEFAULT_TIMEOUT_SECONDS)
 
     def test_explicit_bound_reaches_the_seam(self) -> None:
-        with mock.patch.object(shell_lint, "_run_shellcheck", return_value="") as fake:
+        with mock.patch.object(
+            shell_lint, "_run_shellcheck", return_value=(0, "")
+        ) as fake:
             shell_lint.lint_paths([Path("a.sh")], timeout=4.5)
         self.assertEqual(fake.call_args.args[2], 4.5)
 
@@ -113,7 +120,7 @@ class TestTimeoutBound(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             path = self._make_script(tmp)
             with mock.patch.object(
-                shell_lint, "_run_shellcheck", return_value=""
+                shell_lint, "_run_shellcheck", return_value=(0, "")
             ) as fake:
                 code, _, _ = self._run(
                     ["--path", str(path), "--timeout-seconds", "17.5"]
@@ -126,3 +133,127 @@ class TestTimeoutBound(unittest.TestCase):
         self.assertIn("--timeout-seconds", text)
         # Rendered from the live default= by the formatter, never hardcoded in help=.
         self.assertIn(f"default: {shell_lint.DEFAULT_TIMEOUT_SECONDS}", text)
+
+
+class TestSecurityHardening(unittest.TestCase):
+    """Regression tests for option injection, exit-code validation, and memory limits."""
+
+    def _run_main(self, argv: list[str]) -> tuple[int, str, str]:
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            code = shell_lint.main(argv)
+        return code, out.getvalue(), err.getvalue()
+
+    def test_build_shellcheck_args_inserts_end_of_options(self) -> None:
+        paths = [Path("-V"), Path("--bad-opt"), Path("-eSC2086"), Path("ok.sh")]
+        argv = shell_lint.build_shellcheck_args("shellcheck", paths)
+        self.assertEqual(
+            argv,
+            [
+                "shellcheck",
+                shell_lint.GCC_FORMAT_FLAG,
+                "--",
+                "-V",
+                "--bad-opt",
+                "-eSC2086",
+                "ok.sh",
+            ],
+        )
+
+    def test_judge_batch_rejects_disagreeing_status_and_output(self) -> None:
+        # Clean status with findings is a contradiction.
+        with mock.patch.object(
+            shell_lint,
+            "_run_shellcheck",
+            return_value=(0, "a.sh:1:1: warning: msg [SC2086]\n"),
+        ):
+            with self.assertRaises(shell_lint.CouldNotRun):
+                shell_lint.lint_paths([Path("a.sh")])
+        # Clean status with non-empty unparsed output (e.g. SHELLCHECK_OPTS=-f json -> []).
+        with mock.patch.object(shell_lint, "_run_shellcheck", return_value=(0, "[]\n")):
+            with self.assertRaises(shell_lint.CouldNotRun):
+                shell_lint.lint_paths([Path("a.sh")])
+        # Findings status with zero parsed gcc lines (e.g. JSON output).
+        with mock.patch.object(
+            shell_lint, "_run_shellcheck", return_value=(1, '[{"file":"a.sh"}]\n')
+        ):
+            with self.assertRaises(shell_lint.CouldNotRun):
+                shell_lint.lint_paths([Path("a.sh")])
+
+    def test_judge_batch_rejects_partial_error_and_signal_statuses(self) -> None:
+        for status, output in (
+            (2, "a.sh: openFile: does not exist\n"),
+            (3, "unrecognized option `--bad-opt'\n"),
+            (4, "Unknown format\n"),
+            (99, ""),
+            (-9, ""),
+        ):
+            with self.subTest(status=status):
+                with mock.patch.object(
+                    shell_lint, "_run_shellcheck", return_value=(status, output)
+                ):
+                    with self.assertRaises(shell_lint.CouldNotRun):
+                        shell_lint.lint_paths([Path("a.sh")])
+
+    def test_main_exits_2_on_could_not_run(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "a.sh"
+            path.write_text("#!/bin/sh\necho hi\n", encoding="utf-8", newline="\n")
+            with mock.patch.object(
+                shell_lint,
+                "_run_shellcheck",
+                return_value=(3, "bad option\n"),
+            ):
+                code, out, err = self._run_main(["--path", str(path)])
+        self.assertEqual(code, 2)
+        self.assertEqual(out, "")
+        self.assertIn("ERROR:", err)
+
+    def test_memory_limit_for_platforms(self) -> None:
+        self.assertEqual(shell_lint.memory_limit_for("darwin"), 2 << 30)
+        self.assertEqual(shell_lint.memory_limit_for("linux"), 2 << 30)
+        self.assertIsNone(shell_lint.memory_limit_for("win32"))
+
+    def test_main_exits_2_on_memory_limit_and_watch_failed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "a.sh"
+            path.write_text("#!/bin/sh\necho hi\n", encoding="utf-8", newline="\n")
+            for exc in (
+                bounded_run.MemoryLimitExceeded(
+                    cmd=["shellcheck"], limit=2 << 30, peak=3 << 30
+                ),
+                bounded_run.MemoryWatchFailed(cmd=["shellcheck"], limit=2 << 30),
+            ):
+                with self.subTest(exc=type(exc).__name__):
+                    with mock.patch.object(
+                        shell_lint, "_run_shellcheck", side_effect=exc
+                    ):
+                        code, out, err = self._run_main(["--path", str(path)])
+                    self.assertEqual(code, 2)
+                    self.assertEqual(out, "")
+                    self.assertIn("ERROR:", err)
+
+    @unittest.skipUnless(shutil.which("shellcheck"), "shellcheck is not on PATH")
+    def test_live_dash_filenames_and_shellcheck_opts_json(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for name in ("-V", "--bad-opt", "-eSC2086"):
+                (root / name).write_text(
+                    "#!/bin/sh\necho $UNQUOTED\n", encoding="utf-8", newline="\n"
+                )
+            (root / "target.sh").write_text(
+                "#!/bin/sh\necho $UNQUOTED\n", encoding="utf-8", newline="\n"
+            )
+            previous = Path.cwd()
+            self.addCleanup(os.chdir, previous)
+            os.chdir(root)
+            with mock.patch.dict(os.environ, {}, clear=False):
+                os.environ.pop("SHELLCHECK_OPTS", None)
+                code, out, err = self._run_main(["--path", "."])
+            self.assertEqual(code, 1, err)
+            self.assertIn("SC2086", out)
+            self.assertIn("target.sh", out)
+            # SHELLCHECK_OPTS=-f json must fail closed with exit 2.
+            with mock.patch.dict(os.environ, {"SHELLCHECK_OPTS": "-f json"}):
+                code_json, _out_json, err_json = self._run_main(["--path", "target.sh"])
+            self.assertEqual(code_json, 2, err_json)

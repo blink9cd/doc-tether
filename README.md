@@ -19,7 +19,8 @@ Both install as pre-commit hooks and run directly from a clone; each section bel
 
 ## Install
 
-Needs Python 3.12 or newer. Install into a virtual
+Needs Python 3.12 or newer (make sure `python3` resolves to 3.12 or newer; on macOS,
+where stock `python3` is older, use `python3.12 -m venv .venv`). Install into a virtual
 environment, because Homebrew and Debian Python refuse a
 system-wide `pip install`:
 
@@ -40,7 +41,7 @@ hook needs none of this: pre-commit builds an environment of its own.
 ## shellcheck_md
 
 A README's shell examples are code that no linter reads. A quoting mistake, an unset
-variable or a heredoc that never ends ships in the docs and fails the first time someone
+variable, or a heredoc that never ends ships in the docs and fails the first time someone
 pastes it. shellcheck_md lifts every fenced `bash` and `sh` block out of your Markdown, runs
 [ShellCheck](https://www.shellcheck.net/) over each one, and reports every finding at the
 line and column of the Markdown file it came from. It exits non-zero when ShellCheck finds
@@ -51,7 +52,7 @@ anything, so it can fail a commit or a build.
   it reports.
 - Backtick and tilde fences are both read. A fence's language is the first word of its info
   string, in any case, so ```` ```Bash title="install" ```` is linted as `bash`.
-- `--lang` picks other fence languages (`ksh`, `zsh` and so on); any value replaces the
+- `--lang` picks other fence languages (`ksh`, `zsh`, and so on); any value replaces the
   default `bash` and `sh` pair.
 - Your project's `.shellcheckrc` applies: the one nearest each Markdown file is copied
   beside the blocks lifted from it, where ShellCheck finds it, so its `disable=` and other
@@ -62,8 +63,8 @@ anything, so it can fail a commit or a build.
   `pyproject.toml` that has the table, whether it was found under `--root` or named with
   `--files`; one without the table is passed over, as ruff passes over one without
   `[tool.ruff]`.
-- Findings print sorted by file, line and column, and every line the tool prints is escaped
-  first, so a control character or direction override in a file name, a message or
+- Findings print sorted by file, line, and column, and every line the tool prints is escaped
+  first, so a control character or direction override in a file name, a message, or
   ShellCheck's output shows as `\x1b` or `\u202e` rather than acting on your terminal.
 - Long file lists are split across as many ShellCheck runs as the operating system's
   command-line limit needs, and each run is time-bounded, so a hung ShellCheck is reported
@@ -116,7 +117,8 @@ shellcheck-md --files README.md CONTRIBUTING.md
 ```
 
 The script also runs straight from the clone, with `doc-tether` standing for the clone's
-path. It then uses the `shellcheck` on your `PATH`, since nothing installed one beside it:
+path (substitute `python3.12`, or `python3` when it is 3.12+, without an active venv).
+It then uses the `shellcheck` on your `PATH`, since nothing installed one beside it:
 
 ```bash
 python doc-tether/shellcheck_md/shellcheck_md.py --root docs
@@ -135,7 +137,7 @@ printed before the exit `2`. Every option is in
 
 Each block becomes a temporary script, with a shebang added so ShellCheck picks the right
 dialect. Each finding ShellCheck reports against that script is mapped back to the Markdown
-file, line and column it came from:
+file, line, and column it came from:
 
 ```text
 samples/embedded_shell.md:26:6: note: Double quote to prevent globbing and word splitting. [SC2086]
@@ -195,7 +197,7 @@ the `<name>.md` beside it, or, for one file, the doc `--doc` names. Then:
 - **A `help=` text does not hand-write its default.** `(default: 5)` typed into a help
   string prints twice under `ArgumentDefaultsHelpFormatter` and goes stale when the default
   changes.
-- **A stated Python floor covers the imports.** A docstring, epilog or doc claiming `3.9+`
+- **A stated Python floor covers the imports.** A docstring, epilog, or doc claiming `3.9+`
   while the module imports `tomllib` (3.11) fails.
 - **Named options only, if you ask.** `--check-positionals` fails any positional argument.
   It is a style rule rather than drift, so it is off unless you turn it on.
@@ -203,7 +205,7 @@ the `<name>.md` beside it, or, for one file, the doc `--doc` names. Then:
 The doc can list the options in either of two shapes, or both:
 
 - **An arguments table:** a Markdown table whose first header cell reads `Argument`,
-  `Option` or `Flag`, with each option's `--name` in the first cell. A `Default` column is
+  `Option`, or `Flag`, with each option's `--name` in the first cell. A `Default` column is
   read too.
 - **A pasted `--help` block:** a fenced code block holding the tool's `--help` output,
   starting at its `usage:` line, or at a `$ tool --help` prompt line just above it. Options
@@ -249,10 +251,10 @@ fails with a missing companion doc. Use it, with your own options added, where t
 ```
 
 The default arguments never execute the code being checked, even when the checked tree's
-`pyproject.toml`, or one above it, sets `run_help = true`: `--no-run-help` overrides that
-key. pre-commit replaces the default arguments with any `args` you set, so an `args` list
-without `--no-run-help` lets the key, or a `--run-help` you add, run each CLI's `--help`.
-Do that only for code you trust, and not on pull requests you do not.
+`pyproject.toml`, or one above it, sets `run_help = true`. Execution requires an explicit
+`--run-help` flag on the command line; `run_help = true` in `pyproject.toml` is validated
+but never triggers execution on its own. Add `--run-help` only for code you trust, and not
+on pull requests you do not.
 
 ### Run it directly
 
@@ -264,14 +266,30 @@ cli-doc-consistency --path src/tool.py --doc README.md
 ```
 
 The script also runs straight from the clone, with `doc-tether` standing for the clone's
-path:
+path (substitute `python3.12`, or `python3` when it is 3.12+, without an active venv):
 
 ```bash
 python doc-tether/cli_doc_consistency/cli_doc_consistency.py --path src
 ```
 
+Sample output when a CLI's doc has drifted (exit `1`, run inside `cli_doc_consistency/`,
+with `fix:` lines omitted for brevity):
+
+```bash
+python cli_doc_consistency.py --path samples/widget/widget.py
+```
+
+```text
+===== samples/widget/widget.py =====
+  samples/widget/widget.py:25  [A gating] --count  - help text hardcodes '(default...)' but has no %(default) token...
+  samples/widget/widget.md  [B gating] --mode  - CLI option --mode is not documented in the doc's arguments table or --help block
+Checked 1 CLI file(s): 2 gating finding(s), 0 advisory.
+CLI_DOC_CONSISTENCY FINAL RESULT: FAIL
+```
+
 A `[tool.cli_doc_consistency]` table in the nearest `pyproject.toml` at or above `--path` can
-hold standing `exclude` paths and turn on `run_help` and `check_positionals`. The nearest
+hold standing `exclude` paths and turn on `check_positionals` (`run_help` is validated as a
+boolean but does not enable execution without `--run-help`). The nearest
 `pyproject.toml` is the one read whether or not it has the table, so a nested project's file
 without one leaves the check unconfigured there. shellcheck_md differs: it reads the nearest
 `pyproject.toml` that has its table. Exit codes: `0`
@@ -285,15 +303,15 @@ through a run on each doc shape.
 
 By default the check only reads your source, through Python's `ast`, and executes nothing.
 `--run-help` adds one step: it runs `python <tool> --help` for each CLI it finds, from the
-tool's own folder, to read the real defaults and compare them with the ones the doc states.
-That executes the tool's module-level code and whatever its `--help` path runs. Without it,
-a doc that states defaults gets one note saying they were not checked.
+tool's own folder, with a scrubbed environment allowlist and a memory bound, to read the
+real defaults and compare them with the ones the doc states. That executes the tool's
+module-level code and whatever its `--help` path runs. Without it, a doc that states
+defaults gets one note saying they were not checked.
 
-`run_help = true` in `[tool.cli_doc_consistency]` turns the same step on, and that
-`pyproject.toml` is normally inside the tree being checked, so a repository you did not
-write can turn execution on by itself. To check a tree you do not trust, pass
-`--no-run-help`: it overrides both `--run-help` and the config, and nothing under `--path` is
-executed.
+A repository's `pyproject.toml` cannot turn execution on by itself: `run_help = true` in
+`[tool.cli_doc_consistency]` is validated as a boolean, but ignored unless you explicitly
+pass `--run-help`. `--no-run-help` remains accepted for explicit refusal and cannot be
+combined with `--run-help`.
 
 ### Known limits
 
@@ -301,8 +319,8 @@ executed.
 - Positional arguments and short-only options are not compared with the doc: an
   undocumented `-v` or `input` passes. Only options with a `--long` name are.
 - A parser class is followed to its bases in the same file, or through an import of a
-  module beside the file, in its `src/`, or in a sibling `<module>/<module>.py` (for a file <!-- claim-check: ignore -->
-  inside a `src/`, also a folder beside its tool), for at most four classes. That lookup <!-- claim-check: ignore -->
+  module beside the file, in its `src/`, or in a sibling `<module>/<module>.py` (for a file
+  inside a `src/`, also a folder beside its tool), for at most four classes. That lookup
   can read files outside `--path` and inside excluded folders, though it never reports on
   them. A class reached only through a dotted or relative import or an import inside a
   function, one in a module that is missing or does not parse, or one past that depth,
@@ -320,7 +338,7 @@ executed.
 - An argument group whose title is computed rather than a string literal cannot be matched
   to its section of a pasted `--help` block. Give it a literal title, or list its options in
   a table.
-- Only a purely numeric default is compared, and only with `--run-help`. Paths, `None` and
+- Only a purely numeric default is compared, and only with `--run-help`. Paths, `None`, and
   defaults described in words are left alone, since docs paraphrase those.
 - Exit codes are compared only when the doc has an `## Exit codes` section, and a missing
   code is a note, never a failure.
@@ -357,6 +375,21 @@ python shell_lint/test_shell_lint.py
 python vcs_ignored/test_vcs_ignored.py
 ```
 
+## GitHub Actions
+
+Run both checks directly in CI, assuming `actions/checkout` has already run (substitute
+this repository's URL for `<repository-url>` and pin a commit or release tag in place of
+`<tag>`):
+
+```yaml
+- uses: actions/setup-python@v5
+  with:
+    python-version: "3.12"
+- run: pip install "git+<repository-url>@<tag>"
+- run: shellcheck-md --root .
+- run: cli-doc-consistency --path src/pkg/cli.py --doc README.md --no-run-help
+```
+
 ## License
 
-AGPL-3.0-or-later.
+[AGPL-3.0-or-later](LICENSE).

@@ -47,6 +47,29 @@ GCC_FORMAT_FLAG = "--format=gcc"
 # and reporting the wrong one sends a reader after a PATH problem that does not exist.
 WINERROR_COMMAND_LINE_TOO_LONG = 206
 
+# Per-invocation memory bound for native shellcheck on platforms where bounded_run can
+# monitor process-tree RSS (2 GiB matches shellcheck_md).
+MEMORY_LIMIT_BYTES = 2 << 30
+_WATCHED_PLATFORMS = frozenset({"darwin", "linux"})
+
+# Maximum trailing lines of shellcheck output quoted in a could-not-run diagnostic.
+OUTPUT_TAIL_LINES = 20
+
+# shellcheck's documented exit statuses (0 clean, 1 findings, 2 partial).
+_STATUS_CLEAN = 0
+_STATUS_FINDINGS = 1
+_STATUS_PARTIAL = 2
+_STATUS_MEANINGS = {3: "bad syntax or options", 4: "an unknown output format"}
+
+
+class CouldNotRun(Exception):
+    """shellcheck ran but reached no verdict this tool can trust (exit-2 condition)."""
+
+
+def memory_limit_for(platform: str) -> int | None:
+    """Return the memory bound for *platform*, or None where none can be enforced."""
+    return MEMORY_LIMIT_BYTES if platform in _WATCHED_PLATFORMS else None
+
 
 def build_shellcheck_args(shellcheck: str, paths: Sequence[Path]) -> list[str]:
     """The exact argv one shellcheck invocation receives.
@@ -54,8 +77,9 @@ def build_shellcheck_args(shellcheck: str, paths: Sequence[Path]) -> list[str]:
     One owner for the command line, because it is both SENT and MEASURED: the splitter sizes
     each batch against this function's output with no paths, so a flag added here is charged
     to every batch automatically instead of quietly eating into the budget.
+    ``--`` ends option parsing so filenames starting with ``-`` are never read as flags.
     """
-    return [shellcheck, GCC_FORMAT_FLAG, *(str(p) for p in paths)]
+    return [shellcheck, GCC_FORMAT_FLAG, "--", *(str(p) for p in paths)]
 
 
 def chunk_shell_paths(
@@ -108,4 +132,58 @@ def could_not_run_message(exc: FileNotFoundError, shellcheck: str) -> str:
     return (
         f"ERROR: could not run shellcheck executable {shellcheck!r} "
         "(not found on PATH or at that path)"
+    )
+
+
+def output_tail(output: str) -> str:
+    """Return the last :data:`OUTPUT_TAIL_LINES` lines of *output* for diagnostics."""
+    stripped = output.strip().replace("\r\n", "\n")
+    return "\n".join(stripped.split("\n")[-OUTPUT_TAIL_LINES:]) or "(no output)"
+
+
+def _status_name(returncode: int) -> str:
+    """Format *returncode* as a signal name or an exit status with its meaning."""
+    if returncode < 0:
+        return f"was killed by signal {-returncode}"
+    meaning = _STATUS_MEANINGS.get(returncode, "an undocumented status")
+    return f"exited {returncode} ({meaning})"
+
+
+def judge_batch(returncode: int, output: str, findings_count: int) -> None:
+    """Validate one batch's exit status against its parsed gcc-format finding count.
+
+    Raises :class:`CouldNotRun` when the status and output disagree, when status 0 carries
+    non-empty unparsed output (such as a version banner or ``SHELLCHECK_OPTS=-f json``),
+    or when shellcheck exits with status 2 (partial) or 3+ (error) or a signal.
+    """
+    if returncode == _STATUS_CLEAN:
+        if findings_count > 0:
+            raise CouldNotRun(
+                "shellcheck exited 0 (clean), yet reported "
+                f"{findings_count} finding(s); a status and output that disagree is no "
+                "verdict. Output tail:\n" + output_tail(output)
+            )
+        if output.strip():
+            raise CouldNotRun(
+                "shellcheck exited 0 (clean), yet emitted unexpected output that did not "
+                "parse as gcc-format findings. Is SHELLCHECK_OPTS changing the output "
+                "format? Output tail:\n" + output_tail(output)
+            )
+        return
+    if returncode == _STATUS_FINDINGS:
+        if findings_count > 0:
+            return
+        raise CouldNotRun(
+            "shellcheck exited 1, which means it found something, but none of its output "
+            "parsed as a gcc-format finding. Is SHELLCHECK_OPTS changing the output "
+            "format? Output tail:\n" + output_tail(output)
+        )
+    if returncode == _STATUS_PARTIAL:
+        raise CouldNotRun(
+            "shellcheck exited 2 (some files could not be processed), so the run is "
+            "incomplete. Output tail:\n" + output_tail(output)
+        )
+    raise CouldNotRun(
+        f"shellcheck {_status_name(returncode)} without a verdict. Output tail:\n"
+        + output_tail(output)
     )

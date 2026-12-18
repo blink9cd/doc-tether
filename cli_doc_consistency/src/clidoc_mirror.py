@@ -237,8 +237,7 @@ def _defaults_skipped_finding(md_path: Path) -> Finding:
         None,
         "defaults",
         "documented defaults were not checked: comparing them needs the CLI's live "
-        "--help, and --run-help (or run_help = true in [tool.cli_doc_consistency]) "
-        "executes the target to get it",
+        "--help, and passing --run-help explicitly executes the target to get it",
         "pass --run-help to compare documented defaults, if the target is trusted",
     )
 

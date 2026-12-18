@@ -19,10 +19,12 @@ import tempfile
 import textwrap
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import cli_doc_consistency as mod  # noqa: E402 - import follows the sys.path bootstrap above
+import bounded_run  # noqa: E402 - reached via cli_doc_consistency's sys.path bootstrap
 
 
 class LiveRenderSmokeTest(unittest.TestCase):
@@ -109,6 +111,34 @@ class LiveRenderSmokeTest(unittest.TestCase):
         # The real seam degrades to a RenderFailure (fall back to AST) when it cannot run.
         rendered = mod._render_help(Path("x.py"), "definitely-not-a-real-binary-xyz")
         self.assertIsInstance(rendered, mod.RenderFailure)
+
+    def test_render_help_scrubs_environment_and_sets_memory_limit(self) -> None:
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        root = Path(scratch.name)
+        tool = root / "tool.py"
+        tool.write_text(
+            "import os\nprint(os.environ.get('CLIDOC_TEST_SECRET', 'ABSENT'))\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        with mock.patch.dict(os.environ, {"CLIDOC_TEST_SECRET": "topsecret"}):
+            rendered = mod._render_help(tool, sys.executable)
+        self.assertIsInstance(rendered, str, rendered)
+        self.assertNotIn("topsecret", str(rendered))
+        self.assertIn("ABSENT", str(rendered))
+        self.assertEqual(mod.help_memory_limit("darwin"), 1 << 30)
+        self.assertEqual(mod.help_memory_limit("linux"), 1 << 30)
+        self.assertIsNone(mod.help_memory_limit("win32"))
+        with mock.patch.object(
+            mod.bounded_run,
+            "run_bounded",
+            side_effect=bounded_run.MemoryLimitExceeded(
+                cmd=["py"], limit=1 << 30, peak=2 << 30
+            ),
+        ):
+            failed = mod._render_help(tool, sys.executable)
+        self.assertIsInstance(failed, mod.RenderFailure)
 
 
 class ResolvedSubclassLiveTest(unittest.TestCase):

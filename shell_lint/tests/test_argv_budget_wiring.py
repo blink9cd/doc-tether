@@ -119,14 +119,14 @@ class LintPathsBatchingTests(unittest.TestCase):
     def test_a_subject_set_past_the_ceiling_is_split(self) -> None:
         calls: list[list[Path]] = []
 
-        def fake(exe: str, paths: Sequence[Path], _timeout: float) -> str:
+        def fake(exe: str, paths: Sequence[Path], _timeout: float) -> tuple[int, str]:
             calls.append(list(paths))
             argv = shell_lint.build_shellcheck_args(exe, paths)
             # The point of the split: no single invocation may exceed what the OS accepts.
             self.assertLessEqual(
                 argv_budget.rendered_length(argv), argv_budget.argv_limit_for(exe)
             )
-            return ""
+            return (0, "")
 
         with tempfile.TemporaryDirectory() as directory:
             subjects = over_ceiling_paths(Path(directory))
@@ -138,8 +138,8 @@ class LintPathsBatchingTests(unittest.TestCase):
     def test_findings_from_every_batch_are_merged(self) -> None:
         # A finding reported by each batch must survive: accumulating per batch is what stops
         # a later invocation's output being dropped on the floor.
-        def fake(_exe: str, paths: Sequence[Path], _timeout: float) -> str:
-            return f"{paths[-1]}:2:1: warning: Issue. [SC1234]\n"
+        def fake(_exe: str, paths: Sequence[Path], _timeout: float) -> tuple[int, str]:
+            return (1, f"{paths[-1]}:2:1: warning: Issue. [SC1234]\n")
 
         with tempfile.TemporaryDirectory() as directory:
             with mock.patch.object(shell_lint, "_run_shellcheck", fake):
@@ -153,8 +153,11 @@ class LintPathsBatchingTests(unittest.TestCase):
         # Parsed per batch rather than over one concatenated blob. Without the trailing
         # newline an output would otherwise weld its last line onto the next batch's first,
         # and BOTH findings would vanish -- the welded line matches no pattern.
-        def fake(_exe: str, paths: Sequence[Path], _timeout: float) -> str:
-            return f"{paths[-1]}:2:1: warning: Issue. [SC1234]"  # no trailing newline
+        def fake(_exe: str, paths: Sequence[Path], _timeout: float) -> tuple[int, str]:
+            return (
+                1,
+                f"{paths[-1]}:2:1: warning: Issue. [SC1234]",
+            )  # no trailing newline
 
         with tempfile.TemporaryDirectory() as directory:
             subjects = over_ceiling_paths(Path(directory))
@@ -168,9 +171,9 @@ class LintPathsBatchingTests(unittest.TestCase):
         # both say so, and a shared-deadline rewrite would silently falsify them.
         seen: list[float] = []
 
-        def fake(_exe: str, _paths: Sequence[Path], timeout: float) -> str:
+        def fake(_exe: str, _paths: Sequence[Path], timeout: float) -> tuple[int, str]:
             seen.append(timeout)
-            return ""
+            return (0, "")
 
         with tempfile.TemporaryDirectory() as directory:
             with mock.patch.object(shell_lint, "_run_shellcheck", fake):
@@ -192,7 +195,7 @@ class CouldNotRunDiagnosticTests(unittest.TestCase):
     def _main_stderr(raised: FileNotFoundError) -> tuple[int, str]:
         """Run main() over one script whose shellcheck call raises *raised*."""
 
-        def fake(_exe: str, _paths: Sequence[Path], _timeout: float) -> str:
+        def fake(_exe: str, _paths: Sequence[Path], _timeout: float) -> tuple[int, str]:
             raise raised
 
         with tempfile.TemporaryDirectory() as directory:
