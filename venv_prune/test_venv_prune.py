@@ -90,6 +90,15 @@ class IsVirtualenvTest(unittest.TestCase):
         """A dir removed between listing and checking must read False, not raise."""
         self.assertFalse(venv_prune.is_virtualenv(self.root / "gone"))
 
+    def test_symlinked_marker_does_not_count(self) -> None:
+        """A symlink named pyvenv.cfg must not silently prune a directory."""
+        real_file = self.root / "real_cfg"
+        real_file.write_text("home = /usr/bin\n", encoding="utf-8", newline="")
+        spoofed = self.root / "spoofed"
+        spoofed.mkdir()
+        (spoofed / _MARKER).symlink_to(real_file)
+        self.assertFalse(venv_prune.is_virtualenv(spoofed))
+
 
 class IsUnderVirtualenvTest(unittest.TestCase):
     """The ancestor form, for gates that filter a discovered path instead of pruning."""

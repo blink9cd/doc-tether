@@ -212,7 +212,20 @@ class TestSecurityHardening(unittest.TestCase):
     def test_memory_limit_for_platforms(self) -> None:
         self.assertEqual(shell_lint.memory_limit_for("darwin"), 2 << 30)
         self.assertEqual(shell_lint.memory_limit_for("linux"), 2 << 30)
-        self.assertIsNone(shell_lint.memory_limit_for("win32"))
+        self.assertEqual(shell_lint.memory_limit_for("win32"), 2 << 30)
+        self.assertIsNone(shell_lint.memory_limit_for("sunos5"))
+
+    def test_resolve_shellcheck_non_windows_uses_which(self) -> None:
+        with mock.patch("shutil.which", return_value="/usr/bin/shellcheck"):
+            self.assertEqual(
+                shell_lint.resolve_shellcheck("shellcheck", platform="linux"),
+                "/usr/bin/shellcheck",
+            )
+        with mock.patch("shutil.which", return_value=None):
+            self.assertEqual(
+                shell_lint.resolve_shellcheck("shellcheck", platform="linux"),
+                "shellcheck",
+            )
 
     def test_main_exits_2_on_memory_limit_and_watch_failed(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -245,15 +258,94 @@ class TestSecurityHardening(unittest.TestCase):
                 "#!/bin/sh\necho $UNQUOTED\n", encoding="utf-8", newline="\n"
             )
             previous = Path.cwd()
-            self.addCleanup(os.chdir, previous)
             os.chdir(root)
-            with mock.patch.dict(os.environ, {}, clear=False):
-                os.environ.pop("SHELLCHECK_OPTS", None)
-                code, out, err = self._run_main(["--path", "."])
-            self.assertEqual(code, 1, err)
-            self.assertIn("SC2086", out)
-            self.assertIn("target.sh", out)
-            # SHELLCHECK_OPTS=-f json must fail closed with exit 2.
-            with mock.patch.dict(os.environ, {"SHELLCHECK_OPTS": "-f json"}):
-                code_json, _out_json, err_json = self._run_main(["--path", "target.sh"])
-            self.assertEqual(code_json, 2, err_json)
+            try:
+                with mock.patch.dict(os.environ, {}, clear=False):
+                    os.environ.pop("SHELLCHECK_OPTS", None)
+                    code, out, err = self._run_main(["--path", "."])
+                self.assertEqual(code, 1, err)
+                self.assertIn("SC2086", out)
+                self.assertIn("target.sh", out)
+                # SHELLCHECK_OPTS=-f json must fail closed with exit 2.
+                with mock.patch.dict(os.environ, {"SHELLCHECK_OPTS": "-f json"}):
+                    code_json, _out_json, err_json = self._run_main(
+                        ["--path", "target.sh"]
+                    )
+                self.assertEqual(code_json, 2, err_json)
+            finally:
+                os.chdir(previous)
+
+    def test_shellcheck_opts_fails_closed_even_for_suppressing_flags(self) -> None:
+        """M38a: any non-empty SHELLCHECK_OPTS must raise CouldNotRun (exit 2)."""
+        with mock.patch.dict(os.environ, {"SHELLCHECK_OPTS": "-e SC2086"}):
+            with mock.patch.object(
+                shell_lint, "_run_shellcheck", return_value=(0, "")
+            ) as fake:
+                with self.assertRaises(shell_lint.CouldNotRun):
+                    shell_lint.lint_paths([Path("a.sh")])
+                fake.assert_not_called()
+
+    def test_cmd_shim_rejects_metacharacters_in_paths(self) -> None:
+        """M38b: .cmd/.bat shim invocations must reject cmd.exe metacharacters."""
+        with mock.patch.dict(os.environ, {"SHELLCHECK_OPTS": ""}):
+            with mock.patch.object(
+                shell_lint, "_run_shellcheck", return_value=(0, "")
+            ) as fake:
+                with self.assertRaises(shell_lint.CouldNotRun):
+                    shell_lint.lint_paths(
+                        [Path("evil&calc.sh")], shellcheck=r"C:\tools\shellcheck.cmd"
+                    )
+                fake.assert_not_called()
+                # Safe paths with a .cmd shim are allowed.
+                self.assertEqual(
+                    shell_lint.lint_paths(
+                        [Path("clean.sh")], shellcheck=r"C:\tools\shellcheck.cmd"
+                    ),
+                    [],
+                )
+
+    def test_resolve_shellcheck_handles_explicit_posix_and_win32_without_cwd(
+        self,
+    ) -> None:
+        """M38b: resolve_shellcheck resolves bare names on PATH and skips Windows CWD."""
+        self.assertEqual(
+            shell_lint.resolve_shellcheck("/usr/bin/shellcheck", platform="linux"),
+            "/usr/bin/shellcheck",
+        )
+        with mock.patch.object(os, "altsep", "\\"):
+            self.assertEqual(
+                shell_lint.resolve_shellcheck(r"dir\shellcheck.exe", platform="win32"),
+                r"dir\shellcheck.exe",
+            )
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cwd_dir = root / "cwd"
+            bin_dir = root / "bin"
+            cwd_dir.mkdir()
+            bin_dir.mkdir()
+            (cwd_dir / "shellcheck.CMD").write_text("", encoding="utf-8", newline="\n")
+            real_shim = bin_dir / "shellcheck.CMD"
+            real_shim.write_text("", encoding="utf-8", newline="\n")
+            path_env = os.pathsep.join(["", ".", str(bin_dir)])
+            with mock.patch.dict(
+                os.environ,
+                {"PATH": path_env, "PATHEXT": os.pathsep.join([".EXE", ".CMD"])},
+            ):
+                self.assertEqual(
+                    shell_lint.resolve_shellcheck("shellcheck", platform="win32"),
+                    str(real_shim),
+                )
+                self.assertEqual(
+                    shell_lint.resolve_shellcheck("shellcheck.CMD", platform="win32"),
+                    str(real_shim),
+                )
+                self.assertEqual(
+                    shell_lint.resolve_shellcheck("missing_sc", platform="win32"),
+                    "missing_sc",
+                )
+
+    def test_combine_output_separates_non_empty_streams_with_newline(self) -> None:
+        """L22: stdout lacking a trailing newline must not weld onto stderr."""
+        self.assertEqual(shell_lint.combine_output("a", "b"), "a\nb")
+        self.assertEqual(shell_lint.combine_output("a\n", "b"), "a\nb")
+        self.assertEqual(shell_lint.combine_output("", "b"), "b")

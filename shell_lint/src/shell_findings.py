@@ -7,9 +7,10 @@ because every ``src/`` in this family goes on ``sys.path`` as a DIRECTORY: two t
 shipping a generic module name would collide in any process importing both, and the loser
 would be shadowed silently.
 
-The record sits here rather than with either producer because it has TWO: shellcheck's
-output is parsed into it, and this tool's own sourced-script checks build it directly. A
-record owned by one of them would leave the other importing across the feature boundary.
+The record sits here rather than with any single producer because multiple layers build
+it: shellcheck's output is parsed into it, and this tool's own sourced-script and
+bare-mktemp checks construct it directly. A record owned by one producer would leave the
+others importing across feature boundaries.
 
 Entry point assumptions
 -----------------------

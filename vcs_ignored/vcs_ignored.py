@@ -50,10 +50,13 @@ than descending it. Reads only; writes nothing.
 
 from __future__ import annotations
 
+import os
+import shutil
 import subprocess
 import sys
 from collections.abc import Callable
 from pathlib import Path
+from typing import Final
 
 # bounded_run is the shared bounded-capture run seam in a sibling per-tool folder;
 # resolve it from this file's own location so the module stays location-independent
@@ -80,13 +83,26 @@ GIT_TIMEOUT_CODE = 124
 # reachable without breaking a real git.
 RunGitFn = Callable[[list[str], Path, float], tuple[int, bytes]]
 
-#: Prefix disabling fsmonitor hooks so untrusted .git/config cannot run commands.
-_GIT_SAFE_PREFIX = (
-    "git",
+#: Flags disabling fsmonitor hooks so untrusted .git/config cannot run commands.
+_GIT_SAFE_FLAGS: Final = (
     "-c",
     "core.fsmonitor=",
     "-c",
     "core.useBuiltinFSMonitor=false",
+)
+
+#: Environment variables stripped before invoking git so ambient repository or
+#: executable overrides cannot redirect queries or hijack subcommands.
+_STRIPPED_GIT_ENV: Final = frozenset(
+    {
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_COMMON_DIR",
+        "GIT_INDEX_FILE",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_EXEC_PATH",
+    }
 )
 
 #: The enumeration. Each flag is load-bearing; see the module docstring. A tuple, not a
@@ -101,20 +117,50 @@ _LS_FILES_ARGS = (
 )
 
 
+def _resolve_git_bin() -> str | None:
+    """Resolve ``git`` on ``PATH``, excluding implicit ``cwd`` hits on Windows."""
+    hit = shutil.which("git")
+    if hit is None or sys.platform != "win32":
+        return hit
+    cwd = Path.cwd().resolve()
+    if Path(hit).resolve().parent == cwd:
+        path_entries = os.environ.get("PATH", "").split(os.pathsep)
+        if not any(entry and Path(entry).resolve() == cwd for entry in path_entries):
+            return None
+    return hit
+
+
+def _sanitized_git_env() -> dict[str, str]:
+    """Copy ``os.environ`` without git repository-redirection or exec-path overrides."""
+    return {
+        key: value for key, value in os.environ.items() if key not in _STRIPPED_GIT_ENV
+    }
+
+
 def run_git(args: list[str], cwd: Path, timeout: float) -> tuple[int, bytes]:
     """Run ``git <args>`` in *cwd*; return (returncode, stdout bytes).
 
     The default seam :func:`ignored_entries` uses, public so a caller wrapping the seam
-    (to tell a failure from an empty answer, say) can delegate to the real one.
+    (to tell a failure from an empty answer, say) can delegate to the real one. Callers
+    must pass trusted, static git subcommand arguments only (never untrusted paths or
+    flags starting with ``-``).
 
-    Neither failure raises: a missing git binary (or any other OSError) is reported as
-    :data:`GIT_ABSENT_CODE` and a git that outran *timeout* as :data:`GIT_TIMEOUT_CODE`.
-    Both are non-zero, and every caller treats them alike -- the two constants name the
-    cause for whoever reads a failure, they do not change the outcome.
+    Strips repository-redirection and exec-path ``GIT_*`` environment variables and
+    disables ``core.fsmonitor`` before spawning. Neither failure raises: a missing git
+    binary (or any other OSError) is reported as :data:`GIT_ABSENT_CODE` and a git that
+    outran *timeout* as :data:`GIT_TIMEOUT_CODE`. Both are non-zero, and every caller
+    treats them alike -- the two constants name the cause for whoever reads a failure,
+    they do not change the outcome.
     """
+    git_bin = _resolve_git_bin()
+    if git_bin is None:
+        return GIT_ABSENT_CODE, b""
     try:
         proc = bounded_run.run_bounded_bytes(
-            [*_GIT_SAFE_PREFIX, *args], timeout=timeout, cwd=cwd
+            [git_bin, *_GIT_SAFE_FLAGS, *args],
+            timeout=timeout,
+            cwd=cwd,
+            env=_sanitized_git_env(),
         )
     # Each handler carries its own exclusion rather than the function carrying one: the
     # body above runs for real in every case that drives a real repository, so an edit
@@ -137,8 +183,26 @@ def _toplevel(start: Path, *, run_git: RunGitFn, timeout: float) -> Path | None:
     code, out = run_git(["rev-parse", "--show-toplevel"], start, timeout)
     if code != 0:
         return None
-    top = out.decode("utf-8", "surrogateescape").strip()
-    return Path(top) if top else None
+    top = out.decode("utf-8", "surrogateescape").rstrip("\r\n")
+    return Path(top) if top.strip() else None
+
+
+def _safe_ignored_path(top_resolved: Path, raw_entry: bytes) -> Path | None:
+    """Resolve one relative ``ls-files`` entry inside *top_resolved*, dropping links/escapes."""
+    rel = Path(raw_entry.decode("utf-8", "surrogateescape"))
+    if rel.is_absolute() or bool(rel.anchor) or ".." in rel.parts:
+        return None
+    candidate = top_resolved / rel
+    # An ignored SYMLINK is dropped before anything is resolved. Resolving it yields its
+    # target, so an ignored link `latest -> pkg` would come back as tracked `pkg/` and
+    # every caller would prune shipping source: a false clean. Dropped, the link is only
+    # not pruned, which costs noise at worst (vcs_ignored.md, "Ignored symlinks").
+    if candidate.is_symlink():
+        return None
+    resolved = candidate.resolve()
+    if resolved != top_resolved and top_resolved not in resolved.parents:
+        return None
+    return resolved
 
 
 def _enumerate(
@@ -153,19 +217,18 @@ def _enumerate(
     code, out = run_git([*_LS_FILES_ARGS], top, timeout)
     if code != 0:
         return None
+    top_resolved = top.resolve()
     # git terminates the stream with a trailing NUL, which splits into an empty tail;
     # the truth test drops it. A directory entry arrives with a trailing slash, which
     # pathlib normalizes away, so "junk/" and "junk" are the same Path.
-    named = (
-        top / entry.decode("utf-8", "surrogateescape")
-        for entry in out.split(b"\x00")
-        if entry
-    )
-    # An ignored SYMLINK is dropped before anything is resolved. Resolving it yields its
-    # target, so an ignored link `latest -> pkg` would come back as tracked `pkg/` and
-    # every caller would prune shipping source: a false clean. Dropped, the link is only
-    # not pruned, which costs noise at worst (vcs_ignored.md, "Ignored symlinks").
-    return tuple(path.resolve() for path in named if not path.is_symlink())
+    paths: list[Path] = []
+    for raw_entry in out.split(b"\x00"):
+        if not raw_entry:
+            continue
+        safe = _safe_ignored_path(top_resolved, raw_entry)
+        if safe is not None:
+            paths.append(safe)
+    return tuple(paths)
 
 
 def ignored_entries(

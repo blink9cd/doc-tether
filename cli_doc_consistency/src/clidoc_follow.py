@@ -40,6 +40,10 @@ from clidoc_calls import CallSite, FunctionFacts, HANDLE_METHODS
 #: entry point, a registration module, a command module); the cap bounds a pathological one.
 MAX_FOLLOW_HOPS = 8
 
+#: Total function-entry steps allowed across one follow walk, bounding combinatorial
+#: call graphs against exponential CPU blowup.
+MAX_FOLLOW_STEPS = 256
+
 #: A function entered with a set of handle parameters: the module's key, its name, them.
 _Entry = tuple[str, str, frozenset[str]]
 
@@ -50,6 +54,7 @@ class _Walk:
     def __init__(self, load: ModuleLoader) -> None:
         self._load = load
         self._depth: dict[_Entry, int] = {}
+        self._steps = 0
         self.reached: dict[str, ModuleFacts] = {}
 
     def enter(
@@ -59,10 +64,14 @@ class _Walk:
 
         Re-entering with the same handles is refused unless by a shorter path, which can
         still reach past the cap where the longer one stopped; a cycle is never shorter.
+        Stops once :data:`MAX_FOLLOW_STEPS` entries have been explored.
         """
+        if self._steps >= MAX_FOLLOW_STEPS:
+            return
         entry = (facts.key, name, received)
         if self._depth.get(entry, MAX_FOLLOW_HOPS + 1) <= hops:
             return
+        self._steps += 1
         self._depth[entry] = hops
         self.reached[facts.key] = facts
         function = facts.functions[name]

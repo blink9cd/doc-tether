@@ -244,6 +244,18 @@ class MainTest(unittest.TestCase):
         self.assertEqual(code, 2)
         self.assertIn("not a Python file", err)
 
+    def test_special_path_not_dir_or_file(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        special = root / "special.py"
+        with (
+            mock.patch.object(Path, "exists", return_value=True),
+            mock.patch.object(Path, "is_dir", return_value=False),
+            mock.patch.object(Path, "is_file", return_value=False),
+        ):
+            code, _o, err = self._run(["--path", str(special)])
+        self.assertEqual(code, 2)
+        self.assertIn("not a regular file or directory", err)
+
     def test_malformed_config(self) -> None:
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         (root / "pyproject.toml").write_text(

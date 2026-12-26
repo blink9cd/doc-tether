@@ -55,7 +55,14 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "nothing_examine
 # and a nested worktree's Markdown out of src/markdown_selection; argv_budget owns the
 # command-line ceilings and the splitter, so each budget is measured from what is launched;
 # shell_lint owns the SL004 bare-mktemp detector that src/fence_mktemp runs on each fence.
-for _lib in ("venv_prune", "nested_checkout", "argv_budget", "shell_lint"):
+for _lib in (
+    "atomic_write",
+    "pyproject_config",
+    "venv_prune",
+    "nested_checkout",
+    "argv_budget",
+    "shell_lint",
+):
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent / _lib))
 # fence_findings and markdown_selection are this tool's own private modules, in its `src/`
 # dir, resolved from this file's location for the same reason as the
@@ -73,6 +80,7 @@ import fence_findings  # noqa: E402 - import follows the sys.path bootstrap abov
 import fence_mktemp  # noqa: E402 - import follows the sys.path bootstrap above
 import markdown_selection  # noqa: E402 - import follows the sys.path bootstrap above
 import nothing_examined  # noqa: E402 - import follows the sys.path bootstrap above
+import shellcheck_init  # noqa: E402 - import follows the sys.path bootstrap above
 import shellcheck_invocation  # noqa: E402 - import follows the sys.path bootstrap above
 import shellcheck_launch  # noqa: E402 - import follows the sys.path bootstrap above
 import shellcheck_scratch  # noqa: E402 - import follows the sys.path bootstrap above
@@ -117,6 +125,7 @@ output_tail = shellcheck_invocation.output_tail
 order_findings = shellcheck_invocation.order_findings
 keep_gathered = shellcheck_invocation.keep_gathered
 resolve_default_shellcheck = shellcheck_invocation.resolve_default_shellcheck
+resolve_shellcheck = shellcheck_invocation.resolve_shellcheck
 ScratchWriteError = shellcheck_scratch.ScratchWriteError
 split_at_files = argv_files_split.split_at_files
 
@@ -139,16 +148,10 @@ DEFAULT_SHELLCHECK = "shellcheck"
 def _run_shellcheck(
     shellcheck: str, script_paths: Sequence[Path], timeout: float
 ) -> tuple[int, str]:
-    """Run shellcheck in gcc format over `script_paths`; return (exit status, output).
+    """Run shellcheck in gcc format over one batch of `script_paths`; return (rc, output).
 
-    *script_paths* is one batch (see :func:`chunk_script_paths`), all in one folder with
-    one rc file. *timeout* and a memory bound limit this invocation alone (see
-    ``shellcheck_launch``). The output is stdout then stderr. Raises FileNotFoundError when
-    the executable cannot be found (or, on Windows, when the command line is too long,
-    which arrives as the same class and is told apart by ``winerror``), another ``OSError``
-    when it cannot be started, ``subprocess.TimeoutExpired`` after *timeout* seconds, and
-    :class:`CouldNotRun` past the memory bound. The caller maps all of them to the same
-    exit-2 "could not run" rather than a false clean.
+    Bounded by *timeout* and a memory limit (``shellcheck_launch``). Output is stdout then
+    stderr. Raises ``OSError``, ``subprocess.TimeoutExpired``, or :class:`CouldNotRun`.
     """
     argv = build_shellcheck_args(shellcheck, script_paths)
     return shellcheck_launch.run_shellcheck(argv, timeout)
@@ -165,6 +168,8 @@ def _run_group(
     Returns the findings and, for each batch that exited 2, its output tail. Raises
     :class:`CouldNotRun` for a batch with no verdict (see ``judge_batch``).
     """
+    shellcheck = resolve_shellcheck(shellcheck)
+    shellcheck_invocation.reject_cmd_shim_metachars(shellcheck, scripts)
     findings: list[Finding] = []
     partial_tails: list[str] = []
     for batch in chunk_script_paths(
@@ -191,21 +196,11 @@ def lint_markdown(
 ) -> list[Finding]:
     """Extract shell blocks from `md_files`, shellcheck and SL004-check them, in order.
 
-    The generated scripts are grouped by the rc file nearest each Markdown file, each group
-    in its own temporary folder beside a copy of that rc file (see ``shellcheck_scratch``),
-    and each group is split across as many shellcheck invocations as the argv ceiling
-    requires (:func:`chunk_script_paths`); *timeout* applies to each invocation rather
-    than to the whole set. Findings from every batch are accumulated and returned sorted by
-    file, line and column, whatever the grouping.
-
-    Raises :class:`UnreadableMarkdown` before running anything when a file cannot be read,
-    and :class:`ScratchWriteError` when the scripts cannot be written. A missing shellcheck
-    raises FileNotFoundError, one that cannot start another ``OSError``, one that outlasts
-    *timeout* ``subprocess.TimeoutExpired``, and one whose exit status carries no verdict
-    :class:`CouldNotRun`, carrying whatever earlier groups found. All are could-not-run
-    conditions the caller reports as exit 2, and all abandon the remaining batches: an
-    environment fault the next batch would only reproduce. A batch exiting 2 does not stop
-    the run; after every batch has run, :class:`IncompleteRun` carries every finding found.
+    Scripts are grouped by nearest rc file in scratch folders (``shellcheck_scratch``) and
+    split across invocations to fit the argv ceiling (:func:`chunk_script_paths`), with
+    *timeout* applied per call. Findings are merged and sorted by file, line, and column.
+    Raises :class:`UnreadableMarkdown`, :class:`ScratchWriteError`, ``OSError``,
+    ``subprocess.TimeoutExpired``, :class:`CouldNotRun`, or :class:`IncompleteRun`.
     """
     blocks = read_shell_blocks(md_files, langs)
     if not blocks:
@@ -273,11 +268,12 @@ def _select(args: argparse.Namespace) -> tuple[list[Path], int]:
     A run that examined nothing must not read as verified-clean, so the hidden count is
     what ``nothing_examined`` needs to say so. Raises :class:`ConfigError`.
     """
-    cli_excludes = [item.resolve() for item in args.exclude]
+    cli_excludes = [markdown_selection.resolve_path(item) for item in args.exclude]
     if args.files:
         md_files = select_named_files(args.files, cli_excludes)
         return md_files, nothing_examined.hidden_count(
-            len(md_files), lambda: len({path.resolve() for path in args.files})
+            len(md_files),
+            lambda: len({markdown_selection.resolve_path(p) for p in args.files}),
         )
     root = Path(args.root)
     # Read up front as well, so config above --root that cannot be trusted is exit 2 even
@@ -300,30 +296,6 @@ def _interpreter_scripts_dir() -> str | None:
     return sysconfig.get_path("scripts")
 
 
-_EPILOG = (
-    "Prerequisite: a shellcheck executable. Without --shellcheck, the one installed beside "
-    "this Python (where the shellcheck-py package puts it) is used if present, else "
-    "shellcheck on PATH. Give either --root, to lint every Markdown file found under it, "
-    "or --files, to lint the files named; not both. --files must be last: every argument "
-    "after it is a file name, never an option, so a pre-commit hook ends its command "
-    "with --files and the staged files it appends are the ones linted. Each Markdown "
-    "file's nearest .shellcheckrc (or shellcheckrc) is copied beside the scripts lifted "
-    "from it, where shellcheck finds it; SHELLCHECK_OPTS still applies, and one that changes the output format is a "
-    "could-not-run, never a clean result. "
-    "The extracted scripts are split across as many shellcheck calls as the "
-    "command-line ceiling requires, and --timeout-seconds bounds each of them, so "
-    "a split run can take a multiple of it; exceeding it is the same "
-    "could-not-run (exit 2) as a missing executable, never a clean result. "
-    "Each block also gets shell_lint's SL004 check (a mktemp given no template). "
-    "Exit codes: 0 = clean; 1 = findings reported; 2 = untrusted "
-    "pyproject config ([tool.shellcheck_md] malformed or unreadable), a "
-    "--files entry that is not a file, a Markdown file that cannot be read as UTF-8, "
-    "a temporary script that cannot be written, or shellcheck could not be run or reached no verdict (missing, unable to start, "
-    "over a time or memory bound, or an exit status of 2 or more; the findings already reported are "
-    "printed first)."
-)
-
-
 def build_parser() -> argparse.ArgumentParser:
     """Build the CLI (named options only, defaults shown in --help).
 
@@ -339,7 +311,7 @@ def build_parser() -> argparse.ArgumentParser:
         # Hides the None and [] defaults of the options below: neither is a value anyone
         # could type, and each option's help says what leaving it out means instead.
         formatter_class=help_formatter.UnsetHidingFormatter,
-        epilog=_EPILOG,
+        epilog=terminal_safe_parser.CLI_EPILOG,
         # Defense in depth beside the split in main: no prefix of an option is accepted
         # as that option, so a token can only ever mean the option it spells out.
         allow_abbrev=False,
@@ -370,7 +342,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--timeout-seconds",
-        type=float,
+        type=terminal_safe_parser.positive_timeout,
         default=DEFAULT_TIMEOUT_SECONDS,
         help=(
             "Wall-clock bound on each shellcheck call (the scripts are split across as "
@@ -391,6 +363,12 @@ def build_parser() -> argparse.ArgumentParser:
             "without case; repeatable. Any value replaces the built-in "
             f"set ({', '.join(DEFAULT_LANGS)}); omitting it keeps that set."
         ),
+    )
+    parser.add_argument(
+        "--init",
+        action="store_true",
+        default=None,
+        help="Print a starter .pre-commit-config.yaml and [tool.shellcheck_md] snippet and exit.",
     )
     # Declared last, for --help only, so usage prints it last: main splits the command line
     # here before parsing, so argparse never sees it nor any later token (argv_files_split).
@@ -426,8 +404,13 @@ def _lint_and_report(
     Every way the run can fail to reach a verdict is exit 2 here, never 1 (which means
     findings) and never a traceback.
     """
-    shellcheck: str = args.shellcheck or resolve_default_shellcheck(
-        _interpreter_scripts_dir(), windows=os.name == "nt", fallback=DEFAULT_SHELLCHECK
+    shellcheck: str = resolve_shellcheck(
+        args.shellcheck
+        or resolve_default_shellcheck(
+            _interpreter_scripts_dir(),
+            windows=os.name == "nt",
+            fallback=DEFAULT_SHELLCHECK,
+        )
     )
     flag = "the named files" if args.files else "--root"
     try:
@@ -481,7 +464,15 @@ def main(argv: Sequence[str] | None = None) -> int:
     # Only tokens before --files are options: a staged name cannot become one.
     options, names = split_at_files(sys.argv[1:] if argv is None else argv)
     args = parser.parse_args(options)
+    if args.init:
+        if args.root is not None or names is not None:
+            parser.error("--init cannot be combined with --root or --files")
+        sys.stdout.write(shellcheck_init.render_init_scaffold())
+        return 0
     argv_files_split.attach_files(parser, args, names)
+    if args.root is not None and not Path(args.root).is_dir():
+        _print_error(f"ERROR: --root is not a directory: {args.root}")
+        return 2
     if missing := markdown_selection.missing_files(args.files):
         _print_error(f"ERROR: not a file: {', '.join(map(str, missing))}")
         return 2

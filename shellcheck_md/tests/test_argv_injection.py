@@ -91,7 +91,11 @@ class OptionShapedNamesTests(_InjectionCase):
         )
         code, out, _err = self._run(["--files", "a.md", "--shellcheck=./payload.md"])
         self.assertEqual(code, 1)
-        self.assertEqual(self.seen, ["shellcheck"], "the default backend, not the file")
+        self.assertEqual(
+            self.seen,
+            [sut.resolve_shellcheck("shellcheck")],
+            "the default backend, not the file",
+        )
         self.assertIn(f"{Path('--shellcheck=.') / 'payload.md'}:2:6:", out)
         self.assertIn("a.md:2:6:", out)
         self.assertIn("Checked 2 Markdown file(s): 2 shellcheck finding(s).", out)

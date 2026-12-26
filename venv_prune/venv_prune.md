@@ -63,10 +63,11 @@ virtualenv: nothing at or above *root* is examined. Membership is lexical, as
 unresolved; both absolute, or both relative), otherwise the answer is `False`.
 
 A path that cannot be examined (missing, permission-denied, or not a directory) reads
-as *not* a virtualenv. That direction is deliberate for a gate: a wrong `False` costs a
-scan of a tree that turns out to be third-party, while a wrong `True` silently skips real
-source and reports a clean run for code nobody checked. `Path.is_file` already collapses
-those OSError cases to `False`, so the safe default needs no extra handling.
+as *not* a virtualenv, and a symlinked `pyvenv.cfg` is rejected (`os.lstat` plus
+`stat.S_ISREG`) so a symlink cannot silently prune a directory. That direction is
+deliberate for a gate: a wrong `False` costs a scan of a tree that turns out to be
+third-party, while a wrong `True` silently skips real source and reports a clean run
+for code nobody checked.
 
 ## Usage
 

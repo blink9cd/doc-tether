@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import io
 import sys
+import time
 import unittest
 from pathlib import Path
 
@@ -29,6 +30,22 @@ class ParseShellcheckLineTests(unittest.TestCase):
 
     def test_non_finding_line_is_none(self) -> None:
         self.assertIsNone(sut.parse_shellcheck_line("not a finding"))
+        self.assertIsNone(sut.parse_shellcheck_line("[SC2086]"))
+        self.assertIsNone(sut.parse_shellcheck_line("a.sh:1:1: warning: msg [NOTSC]"))
+        self.assertIsNone(sut.parse_shellcheck_line("a.sh:1:1: warning: msg[SC2086]"))
+        self.assertIsNone(sut.parse_shellcheck_line("bad-head [SC2086]"))
+
+    def test_many_spaces_stay_linear_without_redos(self) -> None:
+        """H13: parse_shellcheck_line must not backtrack cubically on spaces."""
+        pathological = "a.sh:1:1: warning: " + (" " * 4000) + "no-code"
+        start = time.perf_counter()
+        self.assertIsNone(sut.parse_shellcheck_line(pathological))
+        elapsed = time.perf_counter() - start
+        self.assertLess(elapsed, 0.25)
+        valid = "a.sh:1:1: warning: msg" + (" " * 4000) + " [SC2086]"
+        parsed = sut.parse_shellcheck_line(valid)
+        assert parsed is not None
+        self.assertEqual((parsed.code, parsed.message), ("SC2086", "msg"))
 
 
 class FindingsFromOutputTests(unittest.TestCase):

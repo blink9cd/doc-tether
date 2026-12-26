@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import io
 import sys
+import time
 import unittest
 from collections.abc import Sequence
 from contextlib import redirect_stdout
@@ -97,6 +98,15 @@ class TestFlagged(unittest.TestCase):
     def test_two_calls_on_one_line_are_two_findings(self) -> None:
         self.assertEqual(len(_find("a=$(mktemp -d); b=$(mktemp)\n")), 2)
 
+    def test_many_mktemp_calls_on_one_line_stay_linear(self) -> None:
+        """M37: _bare_uses_on_line must track string/substitution state in O(N)."""
+        line = ";mktemp" * 4000
+        start = time.perf_counter()
+        findings = shell_lint.find_bare_mktemp([line])
+        elapsed = time.perf_counter() - start
+        self.assertEqual(len(findings), 4000)
+        self.assertLess(elapsed, 1.0)
+
     def test_message_names_the_fix_and_the_reason(self) -> None:
         ((_, message),) = _find("d=$(mktemp -d)\n")
         self.assertIn('mktemp -d "${TMPDIR:-/tmp}/<name>.XXXXXX"', message)
@@ -118,6 +128,11 @@ class TestNotFlagged(unittest.TestCase):
     def test_heredoc_body_is_prose(self) -> None:
         text = "cat <<EOF\nd=$(mktemp -d)\nEOF\nf=$(mktemp)\n"
         self.assertEqual([number for number, _ in _find(text)], [4])
+
+    def test_here_string_does_not_suppress_sl004(self) -> None:
+        """H12: a bash here-string (<<<) must not skip subsequent bare mktemp calls."""
+        text = "cat <<<word\nd=$(mktemp -d)\n"
+        self.assertEqual([number for number, _ in _find(text)], [2])
 
 
 class TestSuppression(unittest.TestCase):

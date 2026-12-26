@@ -134,7 +134,7 @@ Constants and types on the public surface: `DEFAULT_TIMEOUT_SECONDS` (the per-ca
 wall-clock bound), `GIT_ABSENT_CODE` / `GIT_TIMEOUT_CODE` (the synthetic returncodes
 the run seam reports those two causes as), and `RunGitFn` (the seam's type).
 
-*target* may be a file: git needs a directory for its `-C`, so a file target asks about
+*target* may be a file: git needs a directory for its `cwd`, so a file target asks about
 its parent. It is a pure query: it reads a work tree and writes nothing.
 
 `run_git` and `timeout` are the **injected seam** and its bound; callers use the

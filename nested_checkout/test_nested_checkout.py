@@ -86,6 +86,108 @@ class IsNestedCheckoutTest(_Sandbox):
         inner.mkdir()
         self.assertFalse(nested_checkout.is_nested_checkout(inner))
 
+    def test_an_empty_or_non_gitdir_dot_git_file_is_not_a_checkout(self) -> None:
+        """An empty or bogus .git file must not trick walkers into pruning."""
+        empty = self.root / "empty_decoy"
+        _write(empty / nested_checkout.MARKER, "")
+        self.assertFalse(nested_checkout.is_nested_checkout(empty))
+        bogus = self.root / "bogus_decoy"
+        _write(bogus / nested_checkout.MARKER, "not-a-gitdir-pointer\n")
+        self.assertFalse(nested_checkout.is_nested_checkout(bogus))
+
+    def test_gitdir_with_empty_or_nul_path_is_not_a_checkout(self) -> None:
+        """A ``gitdir:`` prefix alone, whitespace-only, or containing NUL is rejected."""
+        for name, content in (
+            ("bare_prefix", "gitdir:\n"),
+            ("spaces_only", "gitdir:   \r\n"),
+            ("nul_in_path", "gitdir: ../.git/\x00worktrees/x\n"),
+        ):
+            with self.subTest(name=name):
+                decoy = self.root / name
+                _write(decoy / nested_checkout.MARKER, content)
+                self.assertFalse(nested_checkout.is_nested_checkout(decoy))
+
+    def test_toctou_swap_between_lstat_and_open_is_refused(self) -> None:
+        """If .git changes to a symlink, non-regular file, or vanishes after lstat, return False."""
+        import errno
+        import os
+        import stat
+        from unittest import mock
+
+        worktree = self.make_worktree("race_wt")
+        with mock.patch.object(
+            os, "open", side_effect=OSError(errno.ELOOP, "symlink swap")
+        ):
+            self.assertFalse(nested_checkout.is_nested_checkout(worktree))
+
+        with mock.patch.object(os, "open", side_effect=FileNotFoundError("vanished")):
+            self.assertFalse(nested_checkout.is_nested_checkout(worktree))
+
+        fake_fifo = mock.Mock(st_mode=stat.S_IFIFO | 0o600)
+        with mock.patch.object(os, "fstat", return_value=fake_fifo):
+            self.assertFalse(nested_checkout.is_nested_checkout(worktree))
+
+        with mock.patch.object(os, "open", side_effect=PermissionError("denied")):
+            with self.assertRaises(PermissionError):
+                nested_checkout.is_nested_checkout(worktree)
+
+    def test_non_regular_dot_git_entry_is_not_a_checkout(self) -> None:
+        """A symlinked .git entry is refused rather than followed."""
+        if sys.platform == "win32":  # pragma: only-on win32
+            self.skipTest("POSIX symlink test")
+        target = self.make_clone("real_repo") / nested_checkout.MARKER
+        decoy = self.root / "symlink_decoy"
+        decoy.mkdir()
+        (decoy / nested_checkout.MARKER).symlink_to(target)
+        self.assertFalse(nested_checkout.is_nested_checkout(decoy))
+
+    def test_permission_error_on_lstat_propagates(self) -> None:
+        """Only FileNotFoundError and NotADirectoryError count as absent."""
+        import os
+        from unittest import mock
+
+        with mock.patch.object(os, "lstat", side_effect=PermissionError("denied")):
+            with self.assertRaises(PermissionError):
+                nested_checkout.is_nested_checkout(self.root)
+
+    def test_an_unreadable_volume_metadata_folder_is_not_a_checkout(self) -> None:
+        """macOS keeps root-only folders at a volume's root; a walk must get past them."""
+        import os
+        from unittest import mock
+
+        for name in sorted(nested_checkout.VOLUME_METADATA_DIRS):
+            with self.subTest(name=name):
+                folder = self.root / name
+                with mock.patch.object(os, "lstat", side_effect=PermissionError("no")):
+                    self.assertFalse(nested_checkout.is_nested_checkout(folder))
+
+    def test_a_readable_checkout_with_a_metadata_name_is_still_one(self) -> None:
+        """The name excuses only a refusal; a marker that can be read still counts."""
+        clone = self.make_clone(".fseventsd")
+        self.assertTrue(nested_checkout.is_nested_checkout(clone))
+
+    def test_a_walk_passes_a_folder_it_may_not_enter(self) -> None:
+        """The real refusal, end to end: the walk that crashed the weekly sweep."""
+        import os
+
+        if sys.platform == "win32" or os.geteuid() == 0:  # pragma: no cover
+            self.skipTest("needs POSIX modes and a user they bind")
+        locked = self.root / ".fseventsd"
+        locked.mkdir()
+        locked.chmod(0)
+        self.addCleanup(locked.chmod, 0o700)
+        kept = self.root / "utilities"
+        kept.mkdir()
+        seen: list[str] = []
+        for here, dirnames, _ in os.walk(self.root):
+            dirnames[:] = [
+                name
+                for name in dirnames
+                if not nested_checkout.is_nested_checkout(Path(here, name))
+            ]
+            seen.append(here)
+        self.assertEqual(seen.count(str(kept)), 1)
+
 
 class IsUnderNestedCheckoutTest(_Sandbox):
     """The ancestor form, for walkers that glob first and filter after."""
@@ -132,6 +234,20 @@ class IsUnderNestedCheckoutTest(_Sandbox):
         top = self.make_worktree("wt")
         self.assertFalse(nested_checkout.is_under_nested_checkout(top, self.root))
 
+    def test_dotdot_segments_are_normalized_lexically(self) -> None:
+        """A ``..`` segment cannot spoof membership in or out of a nested checkout."""
+        self.make_worktree("wt")
+        escaped_wt = self.root / "wt" / ".." / "plain.py"
+        self.assertFalse(
+            nested_checkout.is_under_nested_checkout(escaped_wt, self.root)
+        )
+        entered_wt = self.root / "plain" / ".." / "wt" / "inside.py"
+        self.assertTrue(nested_checkout.is_under_nested_checkout(entered_wt, self.root))
+        escaped_root = self.root / "wt" / ".." / ".." / "outside.py"
+        self.assertFalse(
+            nested_checkout.is_under_nested_checkout(escaped_root, self.root)
+        )
+
 
 class OutsideRootTest(_Sandbox):
     """Nothing at or above *root* is examined, even when a ``.git`` sits up there.
@@ -156,6 +272,14 @@ class OutsideRootTest(_Sandbox):
         self.assertFalse(
             nested_checkout.is_under_nested_checkout(stray, self.inner_root)
         )
+
+    def test_non_regular_git_marker_returns_false(self) -> None:
+        import stat
+        from unittest import mock
+
+        fake_fifo = mock.Mock(st_mode=stat.S_IFIFO | 0o600)
+        with mock.patch.object(nested_checkout.os, "lstat", return_value=fake_fifo):
+            self.assertFalse(nested_checkout.is_nested_checkout(self.inner_root))
 
 
 if __name__ == "__main__":

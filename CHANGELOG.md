@@ -2,6 +2,19 @@
 
 Notable changes to this project, newest first.
 
+## 0.5.0 - 2026-12-26
+
+### Added
+
+- `cli_doc_consistency`: `README.md` fallback when no companion `<name>.md` sits beside a
+  CLI tool.
+- `shellcheck_md`: `--init` mode to scaffold baseline configuration.
+
+### Changed
+
+- Hardened `shell_lint` and `shellcheck_md` output escaping, argv/shim handling, and symlink
+  policy, and vendored `atomic_write` for atomic config updates.
+
 ## 0.4.1 - 2026-12-17
 
 ### Added

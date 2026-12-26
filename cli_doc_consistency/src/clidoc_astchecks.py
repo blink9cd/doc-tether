@@ -26,7 +26,7 @@ from clidoc_astcli import _iter_add_argument_calls, help_literal_text
 from clidoc_model import CHECK_A, CHECK_D, SEVERITY_GATING, Finding
 
 
-# --- Check A / Check C literals ---------------------------------------------
+# --- Check A literals -------------------------------------------------------
 # The token argparse's ArgumentDefaultsHelpFormatter looks for to decide it must
 # not append its own default; when present, a literal "(default" is intentional.
 _DEFAULT_MARKER = "(default"

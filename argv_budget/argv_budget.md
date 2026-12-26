@@ -111,7 +111,7 @@ import argv_budget  # noqa: E402 - import follows the sys.path bootstrap above
 Then, once the executable is resolved and the argv head is known:
 
 ```python
-head = [*ruff_cmd, "format", "--check"]
+head = [*ruff_cmd, "format", "--check", "--"]
 for batch in argv_budget.batch_paths(
     paths,
     prefix_chars=argv_budget.rendered_length(head),
@@ -121,6 +121,11 @@ for batch in argv_budget.batch_paths(
     result = run([*head, *(str(p) for p in batch)])
 ```
 
+Including `"--"` in `head` prevents a leading-dash path from being parsed as a flag and
+keeps `prefix_chars` accurate. For backends that do not accept `--` (such as
+`markdownlint-cli2`), use the backend's own literal-path syntax (for example,
+`:`-prefixed paths via `render`) instead.
+
 Two things the caller still owns. Accumulate results across batches, so a finding in a
 later run is not lost, and apply any per-batch classification *per batch* rather than to
 the combined result, or one batch's findings can mask another batch's death. Any per-call
@@ -129,13 +134,14 @@ take up to three times that bound in total.
 
 ## Worked example
 
-325 files whose paths render 95 characters each, against a 40-character argv head. The
-same list splits differently depending only on what is being launched:
+325 files whose paths render 95 characters each, against a 40-character argv head, with
+`headroom=2048`. The same list splits differently depending only on what is being
+launched:
 
 ```text
-single argv would render: 31219 chars vs ceiling 32767
-ruff.exe  limit=32767  batches= 2  sizes=[319, 6]
-ruff.CMD  limit= 8191  batches= 6  sizes=[63, 63, 63, 63, 63, 10]
+single argv would render: 31240 chars vs ceiling 32767
+ruff.exe  limit=32767  headroom=2048  batches= 2  sizes=[319, 6]
+ruff.CMD  limit= 8191  headroom=2048  batches= 6  sizes=[63, 63, 63, 63, 63, 10]
 ```
 
 The first line is the near miss worth noticing: at 95-character paths this list fits in one

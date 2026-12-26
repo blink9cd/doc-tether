@@ -9,6 +9,7 @@ is a file silently never examined, which reads as a clean run.
 from __future__ import annotations
 
 import io
+import os
 import shutil
 import sys
 import tempfile
@@ -109,6 +110,30 @@ class TestIterShellFiles(unittest.TestCase):
             self.assertEqual(
                 sorted(p.name for p in found), ["a.sh", "b.bash", "c.sh", "tool"]
             )
+
+    def test_skips_symlinks_and_fifos_without_hanging(self) -> None:
+        """M36: symlinks and FIFOs must be skipped rather than followed or blocking."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "tree"
+            root.mkdir()
+            outside = Path(tmp) / "outside.sh"
+            outside.write_text(
+                "#!/bin/sh\necho secret\n", encoding="utf-8", newline="\n"
+            )
+            (root / "real.sh").write_text(
+                "#!/bin/sh\necho ok\n", encoding="utf-8", newline="\n"
+            )
+            (root / "escape.sh").symlink_to(outside)
+            (root / "escape_shebang").symlink_to(outside)
+            if hasattr(os, "mkfifo"):
+                mkfifo = getattr(os, "mkfifo")
+                mkfifo(root / "hang_fifo")
+                mkfifo(root / "hang_fifo.sh")
+            found = shell_lint.iter_shell_files(root, [])
+            self.assertEqual([p.name for p in found], ["real.sh"])
+            if hasattr(os, "mkfifo"):
+                self.assertIsNone(shell_lint.read_first_line(root / "hang_fifo"))
+            self.assertIsNone(shell_lint.read_first_line(root / "escape_shebang"))
 
 
 class TestDiscoverFiles(unittest.TestCase):

@@ -83,6 +83,7 @@ shellcheck_md.py --root DIR [--glob PATTERN] [--exclude PATH ...] [--shellcheck 
                  [--timeout-seconds SECONDS] [--lang LANG ...]
 shellcheck_md.py [--exclude PATH ...] [--shellcheck PATH] [--timeout-seconds SECONDS]
                  [--lang LANG ...] --files FILE ...
+shellcheck_md.py --init
 ```
 
 | Option | Required | Default | Meaning |
@@ -94,6 +95,7 @@ shellcheck_md.py [--exclude PATH ...] [--shellcheck PATH] [--timeout-seconds SEC
 | `--shellcheck` | no | see below | shellcheck executable: name on PATH or full path. |
 | `--timeout-seconds` | no | `300.0` | Wall-clock bound on each `shellcheck` call; exceeding it is exit `2` (could-not-run), never a clean result. |
 | `--lang` | no | `bash`, `sh` | Fence language to lint, matched without case; repeatable. Any value replaces the built-in `bash`, `sh` set. |
+| `--init` | no | off | Print a starter `.pre-commit-config.yaml` and `[tool.shellcheck_md]` configuration snippet and exit `0` (cannot be combined with `--root` or `--files`). |
 
 Exactly one of `--root` and `--files` is required: neither is the usage error "give --root
 or --files", both is "give --root or --files, not both", and `--files` with nothing after it
@@ -176,9 +178,11 @@ the likely cause, never the "0 finding(s)" a parse that ignored the status repor
 each parent, and falls back to the user's own (`~/.shellcheckrc`, then the XDG or
 `%APPDATA%` one). The extracted scripts live in a temporary directory, so that search
 would never see a project's rc file. The tool therefore runs the same search itself from
-each Markdown file's directory up to the filesystem root, groups the scripts by the rc
-file found, writes each group to its own subfolder of the temporary directory, and copies
-that rc file into it as `.shellcheckrc`. `shellcheck`'s own search then finds the copy
+each Markdown file's directory up to the enclosing repository root (stopping before sticky
+world-writable directories such as `/tmp`), groups the scripts by the rc file found, writes
+each group to its own subfolder of the temporary directory, and copies that rc file into it
+as `.shellcheckrc` (read via `read_bytes_nofollow` with a 64 KiB cap and written at mode
+`0600`). `shellcheck`'s own search then finds the copy
 first. Scripts from a Markdown file with no rc file above it sit in a subfolder with none,
 so the user's own rc file still applies to them, exactly as it would to a script with none.
 
@@ -238,8 +242,9 @@ named file's `[tool.shellcheck_md] exclude` comes from the nearest `pyproject.to
 that table (see [Configuration](#configuration)), since named files can sit under different
 projects, unioned with `--exclude`. A file named twice (under two spellings, too, such as
 `a.md` and `<dir>/../a.md`) is linted once, and reported under the spelling given first. A
-symbolic link to a Markdown file is followed, in both modes: it is linted where it points,
-and reported under the name given. A named path that is not a file is exit `2` before
+symbolic link to a Markdown file is never followed, in either mode: `--root` skips it and
+`--files` refuses it with exit `2` as not a regular file. A named path that is not a file
+is exit `2` before
 anything is read: reading it would raise `FileNotFoundError`, the class a missing
 `shellcheck` raises, and the tool would blame the backend.
 
@@ -267,8 +272,9 @@ one call, so the bound is some thirty times a real run. A breach, and a watchdog
 not read the tree, are both a could-not-run (exit `2`) naming the bound, and they abandon the
 remaining batches just as a timeout does.
 
-The bound is held on macOS and Linux only. `bounded_run` has no memory watchdog on Windows
-yet and refuses the option there, so on Windows each call keeps the time bound alone.
+The bound is held on macOS, Linux, and Windows (via a job-object memory limit on Windows).
+On any other platform where `bounded_run` cannot enforce a memory bound, each call keeps
+the time bound alone.
 
 ## Stress and property tests
 

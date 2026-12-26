@@ -110,7 +110,7 @@ class RealRepoTest(unittest.TestCase):
         self.assertEqual(vcs_ignored.ignored_entries(self.repo / "dist" / "staged"), ())
 
     def test_a_file_target_asks_about_its_parent(self) -> None:
-        # git -C needs a directory; a caller may legitimately point --path at one file.
+        # git cwd needs a directory; a caller may legitimately point --path at one file.
         # What that has to pin is WHICH directory git is asked about, so this reads the
         # seam and not the return value: nothing is ever under a file, so () is the only
         # value ANY implementation of that line could produce and asserting on it would
@@ -159,19 +159,98 @@ class RealRepoTest(unittest.TestCase):
         self.assertFalse(marker.exists(), "core.fsmonitor was executed")
         self.assertIn(ignored, entries)
 
-    def test_run_git_prepends_fsmonitor_disable_flags(self) -> None:
+    def test_run_git_prepends_fsmonitor_disable_flags_and_sanitizes_env(self) -> None:
         fake_proc = subprocess.CompletedProcess(
             args=["git"], returncode=0, stdout=b"", stderr=b""
         )
-        with mock.patch.object(
-            vcs_ignored.bounded_run, "run_bounded_bytes", return_value=fake_proc
-        ) as fake:
+        poisoned = {
+            "PATH": "/usr/bin",
+            "GIT_DIR": "/tmp/evil.git",
+            "GIT_WORK_TREE": "/tmp/evil",
+            "GIT_COMMON_DIR": "/tmp/evil-common",
+            "GIT_INDEX_FILE": "/tmp/evil-index",
+            "GIT_OBJECT_DIRECTORY": "/tmp/evil-obj",
+            "GIT_ALTERNATE_OBJECT_DIRECTORIES": "/tmp/evil-alt",
+            "GIT_EXEC_PATH": "/tmp/evil-exec",
+        }
+        with (
+            mock.patch.dict("os.environ", poisoned, clear=True),
+            mock.patch.object(
+                vcs_ignored, "_resolve_git_bin", return_value="/usr/bin/git"
+            ),
+            mock.patch.object(
+                vcs_ignored.bounded_run, "run_bounded_bytes", return_value=fake_proc
+            ) as fake,
+        ):
             vcs_ignored.run_git(["rev-parse", "--show-toplevel"], self.repo, 5.0)
         argv = fake.call_args.args[0]
         self.assertEqual(
             argv[:5],
-            ["git", "-c", "core.fsmonitor=", "-c", "core.useBuiltinFSMonitor=false"],
+            [
+                "/usr/bin/git",
+                "-c",
+                "core.fsmonitor=",
+                "-c",
+                "core.useBuiltinFSMonitor=false",
+            ],
         )
+        passed_env = fake.call_args.kwargs["env"]
+        for key in (
+            "GIT_DIR",
+            "GIT_WORK_TREE",
+            "GIT_COMMON_DIR",
+            "GIT_INDEX_FILE",
+            "GIT_OBJECT_DIRECTORY",
+            "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+            "GIT_EXEC_PATH",
+        ):
+            self.assertNotIn(key, passed_env)
+        self.assertEqual(passed_env["PATH"], "/usr/bin")
+
+    def test_run_git_returns_absent_when_git_not_resolved(self) -> None:
+        with mock.patch.object(vcs_ignored, "_resolve_git_bin", return_value=None):
+            self.assertEqual(
+                vcs_ignored.run_git(["rev-parse", "--show-toplevel"], self.repo, 5.0),
+                (vcs_ignored.GIT_ABSENT_CODE, b""),
+            )
+
+    def test_resolve_git_bin_excludes_cwd_on_windows(self) -> None:
+        with (
+            mock.patch.object(vcs_ignored.sys, "platform", "linux"),
+            mock.patch("vcs_ignored.shutil.which", return_value="/usr/bin/git"),
+        ):
+            self.assertEqual(vcs_ignored._resolve_git_bin(), "/usr/bin/git")
+        with (
+            mock.patch.object(vcs_ignored.sys, "platform", "win32"),
+            mock.patch("vcs_ignored.shutil.which", return_value=None),
+        ):
+            self.assertIsNone(vcs_ignored._resolve_git_bin())
+        with (
+            mock.patch.object(vcs_ignored.sys, "platform", "win32"),
+            mock.patch("vcs_ignored.Path.cwd", return_value=self.repo),
+            mock.patch.dict("os.environ", {"PATH": "/opt/bin"}, clear=True),
+            mock.patch(
+                "vcs_ignored.shutil.which", return_value=str(self.repo / "git.exe")
+            ),
+        ):
+            self.assertIsNone(vcs_ignored._resolve_git_bin())
+        with (
+            mock.patch.object(vcs_ignored.sys, "platform", "win32"),
+            mock.patch("vcs_ignored.Path.cwd", return_value=self.repo),
+            mock.patch.dict("os.environ", {"PATH": str(self.repo)}, clear=True),
+            mock.patch(
+                "vcs_ignored.shutil.which", return_value=str(self.repo / "git.exe")
+            ),
+        ):
+            self.assertEqual(vcs_ignored._resolve_git_bin(), str(self.repo / "git.exe"))
+        outside = "/opt/bin/git.exe"
+        with (
+            mock.patch.object(vcs_ignored.sys, "platform", "win32"),
+            mock.patch("vcs_ignored.Path.cwd", return_value=self.repo),
+            mock.patch.dict("os.environ", {"PATH": "/opt/bin"}, clear=True),
+            mock.patch("vcs_ignored.shutil.which", return_value=outside),
+        ):
+            self.assertEqual(vcs_ignored._resolve_git_bin(), outside)
 
 
 class SeamFailureTest(unittest.TestCase):
@@ -225,6 +304,40 @@ class SeamFailureTest(unittest.TestCase):
             vcs_ignored.ignored_entries(self.target, run_git=one_dir),
             (self.target / "junk",),
         )
+
+    def test_toplevel_preserves_trailing_space_and_strips_only_newlines(self) -> None:
+        spaced = self.target / "repo "
+
+        def spaced_top(args: list[str], cwd: Path, timeout: float) -> tuple[int, bytes]:
+            if args[0] == "rev-parse":
+                return 0, str(spaced).encode("utf-8") + b"\r\n"
+            return 0, b"junk\x00"
+
+        self.assertEqual(
+            vcs_ignored._toplevel(spaced, run_git=spaced_top, timeout=5.0),
+            spaced,
+        )
+
+    def test_escaping_or_absolute_ls_files_entries_are_dropped(self) -> None:
+        with tempfile.TemporaryDirectory() as other_tmp:
+            outside = Path(other_tmp).resolve()
+            (outside / "secret.txt").write_text("x\n", encoding="utf-8", newline="")
+            (self.target / "linkdir").symlink_to(outside, target_is_directory=True)
+
+            def hostile(
+                args: list[str], cwd: Path, timeout: float
+            ) -> tuple[int, bytes]:
+                if args[0] == "rev-parse":
+                    return 0, str(self.target).encode("utf-8") + b"\n"
+                return (
+                    0,
+                    b"../escape\x00/abs/path\x00linkdir\x00linkdir/secret.txt\x00good\x00",
+                )
+
+            self.assertEqual(
+                vcs_ignored.ignored_entries(self.target, run_git=hostile),
+                (self.target / "good",),
+            )
 
 
 if __name__ == "__main__":

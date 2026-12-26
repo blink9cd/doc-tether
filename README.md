@@ -83,8 +83,10 @@ anything, so it can fail a commit or a build.
 
 ### Install as a pre-commit hook
 
-Add this to your repository's `.pre-commit-config.yaml`, with this repository's URL and a
-release tag in place of the placeholders:
+Run `shellcheck-md --init` to print a ready-to-paste `.pre-commit-config.yaml` and
+`[tool.shellcheck_md]` starter snippet, or add this to your repository's
+`.pre-commit-config.yaml`, with this repository's URL and a release tag in place of the
+placeholders:
 
 ```yaml
 repos:
@@ -171,7 +173,8 @@ That output is the shipped sample's, from
 - A `.shellcheckrc` or `shellcheckrc` that is a symbolic link is refused, with exit `2`
   naming it, rather than followed: copying it would read whatever file it points to. Make
   it a regular file.
-- A symbolic link to a Markdown file is followed, and the file it points to is linted.
+- A symbolic link to a Markdown file is never followed: `--root` skips it, and `--files`
+  refuses it with exit `2`.
 - A `[tool.shellcheck_md]` exclude hides files from the run by design, including a
   repository's own docs; an exclude that hides every file says so in the output.
 - A file named with `--files` is linted as named: the directory and virtualenv pruning that
@@ -187,7 +190,9 @@ a commit or a build.
 
 It finds every Python file that constructs an `ArgumentParser` (or a class deriving from
 it, followed through the file's own module and its imports) and pairs each with its doc:
-the `<name>.md` beside it, or, for one file, the doc `--doc` names. Then:
+for a single-file `--path`, the doc `--doc` names; otherwise the sibling `<name>.md`, or,
+during a directory scan when no sibling `<name>.md` exists, the nearest `README.md` from
+the CLI's folder up to `--path`. Then:
 
 - **Every long option is documented, and no other is.** A `--long` option the parser
   defines but the doc omits fails, and so does one the doc lists that the parser does not
@@ -241,9 +246,10 @@ Drop `--no-run-help` from an entry only to compare the doc's defaults with the l
 `--help`, which runs your code (see *Running your code* below).
 
 The hook's default arguments are `--path . --no-run-help`, which checks every CLI in the
-repository against the `<name>.md` beside it: `<dir>/<name>.py` against `<dir>/<name>.md`.
-That form works only when each CLI has such a file; for a CLI documented only in a README it
-fails with a missing companion doc. Use it, with your own options added, where that holds:
+repository against the `<name>.md` beside it (`<dir>/<name>.py` against `<dir>/<name>.md`),
+falling back to the nearest `README.md` up to `--path` when no sibling `<name>.md` exists.
+Use explicit `--path` + `--doc` entries above when a repository has multiple CLIs documented
+in separate files, or add your own options to the default form:
 
 ```yaml
       - id: cli-doc-consistency
@@ -319,8 +325,8 @@ combined with `--run-help`.
 - Positional arguments and short-only options are not compared with the doc: an
   undocumented `-v` or `input` passes. Only options with a `--long` name are.
 - A parser class is followed to its bases in the same file, or through an import of a
-  module beside the file, in its `src/`, or in a sibling `<module>/<module>.py` (for a file
-  inside a `src/`, also a folder beside its tool), for at most four classes. That lookup
+  module beside the file, in its `src` folder, or in a sibling `<module>/<module>.py` (for a file
+  inside a `src` folder, also a folder beside its tool), for at most four classes. That lookup
   can read files outside `--path` and inside excluded folders, though it never reports on
   them. A class reached only through a dotted or relative import or an import inside a
   function, one in a module that is missing or does not parse, or one past that depth,
@@ -363,6 +369,7 @@ to a temporary folder, with the interpreter running the suite:
 python shellcheck_md/test_shellcheck_md.py
 python cli_doc_consistency/test_cli_doc_consistency.py
 python argv_budget/test_argv_budget.py
+python atomic_write/test_atomic_write.py
 python bounded_run/test_bounded_run.py
 python help_formatter/test_help_formatter.py
 python live_pid_guard/test_live_pid_guard.py
@@ -377,7 +384,7 @@ python vcs_ignored/test_vcs_ignored.py
 
 ## GitHub Actions
 
-Run both checks directly in CI, assuming `actions/checkout` has already run (substitute
+Run both checks directly in CI, assuming actions/checkout has already run (substitute
 this repository's URL for `<repository-url>` and pin a commit or release tag in place of
 `<tag>`):
 

@@ -84,6 +84,10 @@ def is_cli_module(
 #: being followed (each branch carries its own, so one branch never refuses another).
 MAX_CLASS_HOPS = 4
 
+#: Total recursive steps allowed across one ``resolves_to_parser`` call, bounding
+#: wide or diamond class graphs against exponential CPU blowup.
+MAX_RESOLVE_STEPS = 256
+
 #: What a local name is bound to by an import: ``(module, attribute)``, where the attribute
 #: is None for ``import module`` itself.
 Binding = tuple[str, str | None]
@@ -135,12 +139,15 @@ def import_bindings(tree: ast.Module) -> dict[str, Binding]:
 
 
 def class_bases(tree: ast.Module) -> dict[str, tuple[ast.expr, ...]]:
-    """Each module-level class's name, mapped to its base expressions in order."""
-    return {
-        node.name: tuple(node.bases)
-        for node in tree.body
-        if isinstance(node, ast.ClassDef)
-    }
+    """Each module-level class's name, mapped to its deduplicated base expressions."""
+    result: dict[str, tuple[ast.expr, ...]] = {}
+    for node in tree.body:
+        if isinstance(node, ast.ClassDef):
+            seen: dict[str, ast.expr] = {}
+            for base in node.bases:
+                seen.setdefault(ast.dump(base), base)
+            result[node.name] = tuple(seen.values())
+    return result
 
 
 def call_targets(tree: ast.Module) -> tuple[ast.expr, ...]:
@@ -184,10 +191,19 @@ def resolves_to_parser(func: ast.expr, facts: ModuleFacts, load: ModuleLoader) -
 
     It passes by the name rule, by naming an imported ``*ArgumentParser`` under an alias,
     or by naming a class one of whose bases passes in turn, within :data:`MAX_CLASS_HOPS`
-    classes. Anything the resolver cannot follow (an unknown name, a module *load* cannot
-    find, an attribute chain) is simply not a parser, never an error.
+    classes and :data:`MAX_RESOLVE_STEPS` total steps. Anything the resolver cannot follow
+    (an unknown name, a module *load* cannot find, an attribute chain) is simply not a
+    parser, never an error.
     """
-    return _resolves(func, facts, load, hops=0, path=frozenset())
+    return _resolves(
+        func,
+        facts,
+        load,
+        hops=0,
+        path=frozenset(),
+        failed_hops={},
+        budget=[MAX_RESOLVE_STEPS],
+    )
 
 
 def _resolves(
@@ -197,13 +213,19 @@ def _resolves(
     *,
     hops: int,
     path: frozenset[tuple[str, str]],
+    failed_hops: dict[tuple[str, str], int],
+    budget: list[int],
 ) -> bool:
     """One step of :func:`resolves_to_parser`: *expr* itself, then each base of its class.
 
-    *path* is the classes between the constructor and *expr*. Each base gets its own
-    copy, so a class one branch gave up on (past the cap, say) is still open to another
-    that reaches it in fewer classes.
+    *path* is the classes between the constructor and *expr*. *failed_hops* memoizes the
+    shallowest depth at which a class was proven not to reach a parser, so a diamond DAG
+    never re-explores a negative class at equal or greater depth while still allowing a
+    shorter branch to retry it. *budget* bounds total calls across the graph.
     """
+    if budget[0] <= 0:
+        return False
+    budget[0] -= 1
     if names_argument_parser(expr) or _aliases_a_parser(expr, facts):
         return True
     if hops >= MAX_CLASS_HOPS:
@@ -212,13 +234,23 @@ def _resolves(
     if target is None:
         return False
     owner, name = target
-    if (owner.key, name) in path:
-        return False  # a cycle: this class is already on the path being followed
-    onward = path | {(owner.key, name)}
-    return any(
-        _resolves(base, owner, load, hops=hops + 1, path=onward)
-        for base in owner.classes.get(name, ())
-    )
+    cid = (owner.key, name)
+    if cid in path or failed_hops.get(cid, MAX_CLASS_HOPS + 1) <= hops:
+        return False  # cycle on current path, or already proven negative at <= hops
+    onward = path | {cid}
+    for base in owner.classes.get(name, ()):
+        if _resolves(
+            base,
+            owner,
+            load,
+            hops=hops + 1,
+            path=onward,
+            failed_hops=failed_hops,
+            budget=budget,
+        ):
+            return True
+    failed_hops[cid] = hops
+    return False
 
 
 def _aliases_a_parser(expr: ast.expr, facts: ModuleFacts) -> bool:
@@ -420,14 +452,30 @@ def _is_sys_exit(func: ast.expr) -> bool:
 
 
 def _int_constants(node: ast.AST) -> set[int]:
-    """Every non-bool integer constant anywhere within *node*."""
-    return {
-        sub.value
-        for sub in ast.walk(node)
-        if isinstance(sub, ast.Constant)
-        and isinstance(sub.value, int)
-        and not isinstance(sub.value, bool)
-    }
+    """Every non-bool integer constant in return-value position within *node*.
+
+    Inspects direct integer constants and ``IfExp`` ``body``/``orelse`` branches only, so
+    integers inside conditions, subscripts, or call arguments are not mistaken for exit
+    codes.
+    """
+    if isinstance(node, ast.Constant):
+        if isinstance(node.value, int) and not isinstance(node.value, bool):
+            return {node.value}
+        return set()
+    if isinstance(node, ast.IfExp):
+        return _int_constants(node.body) | _int_constants(node.orelse)
+    return set()
+
+
+def _iter_shallow_returns(node: ast.AST) -> Iterator[ast.Return]:
+    """Yield every ``return`` directly owned by *node*, skipping nested defs and classes."""
+    for child in ast.iter_child_nodes(node):
+        if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            continue
+        if isinstance(child, ast.Return):
+            yield child
+        else:
+            yield from _iter_shallow_returns(child)
 
 
 def ast_exit_codes(tree: ast.Module) -> set[int]:
@@ -442,9 +490,9 @@ def ast_exit_codes(tree: ast.Module) -> set[int]:
         None,
     )
     if main is not None:
-        for sub in ast.walk(main):
-            if isinstance(sub, ast.Return) and sub.value is not None:
-                codes |= _int_constants(sub.value)
+        for ret in _iter_shallow_returns(main):
+            if ret.value is not None:
+                codes |= _int_constants(ret.value)
     for node in ast.walk(tree):
         if isinstance(node, ast.Call) and _is_sys_exit(node.func):
             for arg in node.args:

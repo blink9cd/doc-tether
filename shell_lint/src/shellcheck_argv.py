@@ -25,6 +25,8 @@ Pure: no filesystem access, no subprocess, no stream writes. Reached through the
 
 from __future__ import annotations
 
+import os
+import shutil
 import sys
 from collections.abc import Sequence
 from pathlib import Path
@@ -48,9 +50,9 @@ GCC_FORMAT_FLAG = "--format=gcc"
 WINERROR_COMMAND_LINE_TOO_LONG = 206
 
 # Per-invocation memory bound for native shellcheck on platforms where bounded_run can
-# monitor process-tree RSS (2 GiB matches shellcheck_md).
+# enforce a process-tree limit (2 GiB matches shellcheck_md).
 MEMORY_LIMIT_BYTES = 2 << 30
-_WATCHED_PLATFORMS = frozenset({"darwin", "linux"})
+_WATCHED_PLATFORMS = frozenset({"darwin", "linux", "win32"})
 
 # Maximum trailing lines of shellcheck output quoted in a could-not-run diagnostic.
 OUTPUT_TAIL_LINES = 20
@@ -61,9 +63,93 @@ _STATUS_FINDINGS = 1
 _STATUS_PARTIAL = 2
 _STATUS_MEANINGS = {3: "bad syntax or options", 4: "an unknown output format"}
 
+# Suffixes executed via cmd.exe on Windows, plus characters cmd.exe interprets.
+_CMD_SHIM_SUFFIXES = frozenset({".cmd", ".bat"})
+_CMD_METACHARS = frozenset('&^%!()<>|"\r\n')
+_DEFAULT_PATHEXT = ".COM;.EXE;.BAT;.CMD"
+
+CLI_EPILOG = (
+    "Prerequisite: a shellcheck executable must be reachable -- on PATH "
+    "or passed via --shellcheck (a name or a full path); if it cannot be "
+    "run the tool exits 2 rather than reporting a false-clean. "
+    "A discovered set too wide for the OS command line is split across several "
+    "shellcheck invocations, and --timeout-seconds bounds EACH of them -- so a "
+    "split run may take a multiple of it. Exceeding the bound is the same "
+    "could-not-run (exit 2), never a clean result. "
+    "Beyond shellcheck, a file carrying a '# sourced-script' marker also gets "
+    "the sourced-script safety checks (SL001 exit / SL002 set -<options> / "
+    "SL003 no executed-vs-sourced guard), because such a script runs in the "
+    "operator's own interactive shell; an unmarked file is not examined by "
+    "them, so a marker-free tree self-skips clean. "
+    "Every script also gets SL004: a mktemp given no template, which macOS "
+    "places outside TMPDIR; '# shell_lint: ignore[SL004] <why>' on the same "
+    "line suppresses one, and a directive with no reason suppresses nothing. "
+    "Exit codes: 0 = clean; 1 = findings reported; 2 = usage error "
+    "(missing, non-existent, or invalid --path / --exclude, or an untrusted "
+    "pyproject.toml) or shellcheck could not be run (missing, outlasted "
+    "--timeout-seconds, exceeded the 2 GiB memory limit, or "
+    "CouldNotRun such as SHELLCHECK_OPTS set, status/output disagreement, "
+    "or cmd.exe metacharacters with a .cmd/.bat shim)."
+)
+
 
 class CouldNotRun(Exception):
     """shellcheck ran but reached no verdict this tool can trust (exit-2 condition)."""
+
+
+def _is_explicit_path(executable: str) -> bool:
+    """True when *executable* is absolute or contains a path separator."""
+    if os.path.isabs(executable) or os.sep in executable:
+        return True
+    return os.altsep is not None and os.altsep in executable
+
+
+def resolve_shellcheck(executable: str, *, platform: str = sys.platform) -> str:
+    """Resolve bare *executable* on PATH once, excluding Windows CWD matches.
+
+    An explicit path (absolute or containing a separator) is returned unchanged. When a
+    bare name cannot be resolved, returns *executable* unchanged so spawning it still
+    raises ``FileNotFoundError`` for the standard exit-2 diagnostic.
+    """
+    if _is_explicit_path(executable):
+        return executable
+    if platform != "win32":
+        return shutil.which(executable) or executable
+    pathext = [
+        ext
+        for ext in os.environ.get("PATHEXT", _DEFAULT_PATHEXT).split(os.pathsep)
+        if ext
+    ]
+    has_ext = Path(executable).suffix.lower() in {ext.lower() for ext in pathext}
+    candidates = [executable] if has_ext else [executable + ext for ext in pathext]
+    for raw_entry in os.environ.get("PATH", "").split(os.pathsep):
+        entry = raw_entry.strip().strip('"')
+        if not entry or entry == ".":
+            continue
+        for candidate in candidates:
+            full = os.path.join(entry, candidate)
+            if os.path.isfile(full):
+                return full
+    return executable
+
+
+def reject_cmd_shim_metachars(shellcheck: str, paths: Sequence[Path]) -> None:
+    """Raise :class:`CouldNotRun` if a ``.cmd``/``.bat`` shim would receive cmd metachars."""
+    if Path(shellcheck).suffix.lower() not in _CMD_SHIM_SUFFIXES:
+        return
+    for path in paths:
+        if any(char in _CMD_METACHARS for char in str(path)):
+            raise CouldNotRun(
+                f"refusing to invoke .cmd/.bat shim {shellcheck!r} with a path "
+                "containing cmd.exe metacharacters"
+            )
+
+
+def combine_output(stdout: str, stderr: str) -> str:
+    """Join *stdout* and *stderr* without welding their boundary lines together."""
+    if stdout and stderr and not stdout.endswith("\n"):
+        return f"{stdout}\n{stderr}"
+    return stdout + stderr
 
 
 def memory_limit_for(platform: str) -> int | None:

@@ -89,23 +89,29 @@ def _rendered_default(entry: str) -> str | None:
 
 
 # fuzz-target
-def parse_help_defaults(help_text: str) -> dict[str, str]:
+def parse_help_defaults(
+    help_text: str, group_titles: Iterable[str] = ()
+) -> dict[str, str]:
     """Map each option to the ``(default: X)`` value argparse rendered for it.
 
-    Parses the ``options:`` block, joins each option's wrapped lines, and reads
-    the trailing ``(default: ...)`` the formatter appends. Options without a
-    rendered default are omitted.
+    Scans every option section (``options:``, ``optional arguments:``, and any custom
+    *group_titles*), joins each option's wrapped lines, and reads the trailing
+    ``(default: ...)`` the formatter appends. Options without a rendered default are
+    omitted.
     """
     lines = help_text.splitlines()
-    start = _options_block_start(lines)
-    if start is None:
-        return {}
+    group_headings = frozenset(f"{title.lower()}:" for title in group_titles)
     defaults: dict[str, str] = {}
-    for entry in _iter_help_entries(lines[start + 1 :]):
-        name = _option_column_name(entry)
-        default = _rendered_default(entry)
-        if name is not None and default is not None:
-            defaults[name] = default
+    for index, line in enumerate(lines):
+        if not (line.strip() and not line.startswith(" ")):
+            continue
+        if not _is_section_heading(line, group_headings):
+            continue
+        for entry in _iter_help_entries(lines[index + 1 :]):
+            name = _option_column_name(entry)
+            default = _rendered_default(entry)
+            if name is not None and default is not None:
+                defaults[name] = default
     return defaults
 
 
@@ -206,15 +212,25 @@ def parse_md_arg_tables(md_text: str) -> list[MdArgTable]:
     all such tables are collected: Check B matches an option against their union.
     """
     lines = md_text.splitlines()
+    outside = _unfenced_flags(lines)
     tables: list[MdArgTable] = []
     index = 0
     while index < len(lines) - 1:
-        if _is_table_row(lines[index]) and _is_table_row(lines[index + 1]):
+        if (
+            outside[index]
+            and outside[index + 1]
+            and _is_table_row(lines[index])
+            and _is_table_row(lines[index + 1])
+        ):
             header = _split_row(lines[index])
             if _is_separator_cells(_split_row(lines[index + 1])):
                 data: list[list[str]] = []
                 cursor = index + 2
-                while cursor < len(lines) and _is_table_row(lines[cursor]):
+                while (
+                    cursor < len(lines)
+                    and outside[cursor]
+                    and _is_table_row(lines[cursor])
+                ):
                     data.append(_split_row(lines[cursor]))
                     cursor += 1
                 # _split_row always yields >=1 cell, so header[0] is safe.
@@ -254,8 +270,9 @@ def _option_default_cell(
 
 
 # A fence opener: up to three spaces of indent, then three or more backticks or tildes,
-# then an info string (any, including none). CommonMark's own shape.
-_FENCE_OPEN_RE = re.compile(r"^( {0,3})(`{3,}|~{3,})")
+# then an info string (any, including none). Per CommonMark, a backtick fence's info
+# string may not contain a backtick (otherwise the line is an inline code span).
+_FENCE_OPEN_RE = re.compile(r"^( {0,3})(`{3,}(?=[^`]*$)|~{3,})")
 
 
 # What a pasted --help block's first non-blank line starts with.
@@ -372,7 +389,9 @@ def _option_entries(
 
 
 def _help_block_table(
-    body: Sequence[str], group_headings: AbstractSet[str]
+    body: Sequence[str],
+    group_headings: AbstractSet[str],
+    group_titles: Sequence[str] = (),
 ) -> MdArgTable:
     """Read one pasted ``--help`` block into the structure an arguments table becomes.
 
@@ -386,7 +405,7 @@ def _help_block_table(
     reader the live render goes through, so the two sides of the comparison parse
     alike.
     """
-    defaults = parse_help_defaults("\n".join(body))
+    defaults = parse_help_defaults("\n".join(body), group_titles)
     options: dict[str, str | None] = {}
     for entry in _option_entries(body, group_headings):
         name = _option_column_name(entry)
@@ -410,9 +429,10 @@ def parse_md_help_blocks(
     (``clidoc_astcli.argument_group_titles``): a pasted heading ``<title>:`` opens an
     option section for each, since argparse prints a custom group under its own title.
     """
-    group_headings = frozenset(f"{title.lower()}:" for title in group_titles)
+    titles = tuple(group_titles)
+    group_headings = frozenset(f"{title.lower()}:" for title in titles)
     return [
-        _help_block_table(body, group_headings)
+        _help_block_table(body, group_headings, titles)
         for body in _fenced_blocks(md_text.splitlines())
         if _is_help_block(body)
     ]
@@ -468,6 +488,7 @@ def parse_md_exit_codes(md_text: str) -> set[int] | None:
     section = _section_after_heading(md_text, r"exit codes?")
     if section is None:
         return None
-    codes = {int(m.group(1)) for m in re.finditer(r"`([0-9])`", section)}
-    codes |= {int(m.group(1)) for m in re.finditer(r"(?i)\bexit\s+([0-9])\b", section)}
+    raw = [m.group(1) for m in re.finditer(r"`([0-9]+)`", section)]
+    raw += [m.group(1) for m in re.finditer(r"(?i)\bexit\s+([0-9]+)\b", section)]
+    codes = {int(token) for token in raw if int(token) <= 255}
     return codes or None

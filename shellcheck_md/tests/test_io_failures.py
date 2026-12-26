@@ -11,6 +11,7 @@ from __future__ import annotations
 import errno
 import io
 import os
+import stat
 import sys
 import tempfile
 import unittest
@@ -90,6 +91,26 @@ class UnreadableMarkdownTests(_TreeCase):
             sut.lint_markdown([md])
         self.assertEqual(seen, [1])
 
+    def test_oversized_markdown_is_unreadable_markdown(self) -> None:
+        """M40a: Markdown reads are capped; oversized files fail with exit 2."""
+        md = self.root / "huge.md"
+        md.write_text("# " + ("a" * 64) + "\n", encoding="utf-8", newline="\n")
+        with mock.patch.object(sut.markdown_selection, "MAX_MARKDOWN_BYTES", 16):
+            code, _out, err = _run(["--files", str(md)])
+        self.assertEqual(code, 2)
+        self.assertIn(str(md), err)
+
+    def test_symlinked_markdown_is_refused_by_read_shell_blocks(self) -> None:
+        """Direct library reads refuse symlinked Markdown files without following them."""
+        target = self.root / "real.md"
+        target.write_text("```bash\necho hi\n```\n", encoding="utf-8", newline="\n")
+        fake_stat = mock.Mock(st_mode=stat.S_IFLNK | 0o777)
+        with mock.patch.object(os, "lstat", return_value=fake_stat):
+            with self.assertRaises(sut.UnreadableMarkdown) as caught:
+                sut.read_shell_blocks([target], ("bash",))
+        self.assertIn(str(target), str(caught.exception))
+        self.assertIn("symbolic link", str(caught.exception))
+
 
 class GlobMatchedDirectoryTests(_TreeCase):
     def test_a_directory_matching_the_glob_is_skipped(self) -> None:
@@ -168,9 +189,13 @@ class ScratchWriteTests(_TreeCase):
         )
 
     def test_an_rc_copy_fault_is_its_own_exit_2(self) -> None:
-        code, err = self._run_with("shutil.copyfile", rc=True)
+        code, err = self._run_with("atomic_write.read_bytes_nofollow", rc=True)
         self._assert_names_the_scratch(
             code, err, "could not copy the ShellCheck rc file"
+        )
+        code2, err2 = self._run_with("atomic_write.replace_bytes", rc=True)
+        self._assert_names_the_scratch(
+            code2, err2, "could not copy the ShellCheck rc file"
         )
 
     def test_a_group_folder_fault_is_its_own_exit_2(self) -> None:

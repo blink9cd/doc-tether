@@ -46,6 +46,8 @@ for code nobody checked. ``Path.is_file`` already collapses those OSError cases 
 
 from __future__ import annotations
 
+import os
+import stat
 from itertools import takewhile
 from pathlib import Path
 
@@ -57,12 +59,16 @@ _MARKER_NAME = "pyvenv.cfg"
 def is_virtualenv(path: Path) -> bool:
     """True when *path* is the root directory of a Python virtual environment.
 
-    Judged solely by the presence of a ``pyvenv.cfg`` *file* directly inside *path*
-    (PEP 405), so the verdict does not depend on the directory's name. Returns
-    ``False``, and never raises, for a file, a missing path, or a directory that
-    cannot be read.
+    Judged solely by the presence of a regular ``pyvenv.cfg`` file (not a symlink)
+    directly inside *path* (PEP 405), so the verdict does not depend on the directory's
+    name and a symlinked marker cannot silently prune a directory. Returns ``False``,
+    and never raises, for a file, a missing path, or a directory that cannot be read.
     """
-    return (path / _MARKER_NAME).is_file()
+    try:
+        st = os.lstat(path / _MARKER_NAME)
+    except OSError:
+        return False
+    return stat.S_ISREG(st.st_mode)
 
 
 def is_under_virtualenv(path: Path, root: Path) -> bool:

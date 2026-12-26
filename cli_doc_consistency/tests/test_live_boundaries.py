@@ -132,7 +132,7 @@ class LiveRenderSmokeTest(unittest.TestCase):
         self.assertIsNone(mod.help_memory_limit("win32"))
         with mock.patch.object(
             mod.bounded_run,
-            "run_bounded",
+            "stream_bounded",
             side_effect=bounded_run.MemoryLimitExceeded(
                 cmd=["py"], limit=1 << 30, peak=2 << 30
             ),

@@ -21,8 +21,10 @@ Reads the filesystem, writes nothing. Reached through the ``sys.path`` insert in
 
 from __future__ import annotations
 
+import codecs
 import logging
 import os
+import stat
 import sys
 from collections.abc import Sequence
 from pathlib import Path
@@ -122,26 +124,85 @@ def has_shell_suffix(path: Path) -> bool:
     return path.suffix.lower() in SHELL_SUFFIXES
 
 
+def _open_regular_flags() -> int:
+    """Open flags for a non-blocking, no-follow binary read of a regular file."""
+    return (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_NOCTTY", 0)
+        | getattr(os, "O_BINARY", 0)
+    )
+
+
+def read_bytes_capped(
+    path: Path, max_bytes: int, logger: logging.Logger
+) -> tuple[bytes, bool] | None:
+    """Read up to *max_bytes* from regular file *path*; return ``(chunk, truncated)``.
+
+    Refuses symlinks (``O_NOFOLLOW``) and non-regular files such as FIFOs (``O_NONBLOCK``
+    plus ``S_ISREG`` on ``fstat``) so discovery and scanning never hang or escape.
+    Returns None on OS error (logged via *logger*) or non-regular file.
+    """
+    try:
+        linfo = os.lstat(path)
+    except OSError as exc:
+        logger.warning("skipping unreadable file %s: %s", path, exc)
+        return None
+    if not stat.S_ISREG(linfo.st_mode):
+        return None
+    try:
+        fd = os.open(path, _open_regular_flags())
+    except OSError as exc:  # pragma: no cover - TOCTOU: vanished/linked after lstat
+        logger.warning("skipping unreadable file %s: %s", path, exc)
+        return None
+    try:
+        if not stat.S_ISREG(
+            os.fstat(fd).st_mode
+        ):  # pragma: no cover - TOCTOU: swapped after lstat
+            return None
+        chunks: list[bytes] = []
+        remaining = max_bytes + 1
+        while remaining > 0:
+            part = os.read(fd, remaining)
+            if not part:
+                break
+            chunks.append(part)
+            remaining -= len(part)
+    except OSError as exc:  # pragma: no cover - post-open read failure
+        logger.warning("skipping unreadable file %s: %s", path, exc)
+        return None
+    finally:
+        os.close(fd)
+    data = b"".join(chunks)
+    return data[:max_bytes], len(data) > max_bytes
+
+
+def decode_capped_utf8(chunk: bytes, *, truncated: bool) -> str | None:
+    """Decode *chunk* as UTF-8, tolerating a split trailing character when *truncated*."""
+    try:
+        return codecs.getincrementaldecoder("utf-8")().decode(
+            chunk, final=not truncated
+        )
+    except UnicodeDecodeError:
+        return None
+
+
 def read_first_line(path: Path) -> str | None:
     """Return the decoded first line of *path*, or None if unreadable/binary.
 
     Reads at most ``SHEBANG_SNIFF_BYTES`` bytes (so a newline-less binary cannot
-    be slurped) and decodes them as UTF-8. Returns None on an OS error (logged)
-    or on non-UTF-8 content (a binary file -- expected, so not logged).
+    be slurped) and decodes them as UTF-8. Returns None on an OS error (logged),
+    a non-regular file/symlink, or non-UTF-8 content (a binary file).
     """
-    try:
-        with path.open("rb") as handle:
-            chunk = handle.read(SHEBANG_SNIFF_BYTES)
-    except OSError as exc:
-        LOGGER.warning("skipping unreadable file %s: %s", path, exc)
+    result = read_bytes_capped(path, SHEBANG_SNIFF_BYTES, LOGGER)
+    if result is None:
         return None
+    chunk, truncated = result
     newline = chunk.find(b"\n")
     if newline != -1:
-        chunk = chunk[:newline]
-    try:
-        return chunk.decode("utf-8")
-    except UnicodeDecodeError:
-        return None
+        chunk, truncated = chunk[:newline], False
+    return decode_capped_utf8(chunk, truncated=truncated)
 
 
 def iter_shell_files(folder: Path, excludes: Sequence[Path]) -> list[Path]:
@@ -160,6 +221,12 @@ def iter_shell_files(folder: Path, excludes: Sequence[Path]) -> list[Path]:
         ]
         for name in filenames:
             file_path = base / name
+            try:
+                info = os.lstat(file_path)
+            except OSError:  # pragma: no cover - entry vanished mid-walk
+                continue
+            if not stat.S_ISREG(info.st_mode):
+                continue
             if file_path.suffix.lower() in _BINARY_SUFFIXES:
                 continue
             if pyproject_config.is_under(file_path, excludes):
@@ -169,6 +236,29 @@ def iter_shell_files(folder: Path, excludes: Sequence[Path]) -> list[Path]:
             ):
                 found.append(file_path)
     return sorted(found)
+
+
+def check_cli_path_exists(path: Path) -> bool | None:
+    """Return whether *path* exists, or None if *path* is invalid (NUL/symlink loop)."""
+    if "\x00" in str(path):
+        return None
+    try:
+        return path.exists()
+    except (ValueError, OSError, RuntimeError):
+        return None
+
+
+def resolve_cli_excludes(items: Sequence[Path]) -> list[Path] | None:
+    """Resolve ``--exclude`` entries, or return None on NUL/symlink-loop errors."""
+    resolved: list[Path] = []
+    for item in items:
+        if "\x00" in str(item):
+            return None
+        try:
+            resolved.append(item.resolve())
+        except (ValueError, OSError, RuntimeError):
+            return None
+    return resolved
 
 
 def discover_files(path: Path, excludes: Sequence[Path]) -> list[Path]:

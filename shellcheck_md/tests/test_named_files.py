@@ -9,6 +9,8 @@ how it refuses a command that names both inputs, neither, or a file that is not 
 from __future__ import annotations
 
 import io
+import os
+import stat
 import sys
 import tempfile
 import unittest
@@ -136,6 +138,25 @@ class NamedFilesTest(unittest.TestCase):
         self.assertEqual(code, 2)
         self.assertIn("--root", err)
         self.assertNotIn("not both", err)
+
+    def test_symlinked_named_file_is_refused_with_exit_2(self) -> None:
+        """--files refuses symlinked Markdown just as --root skips it."""
+        target = self._write("real.md")
+        link = self.root / "link.md"
+        fake_stat = mock.Mock(st_mode=stat.S_IFLNK | 0o777)
+        with mock.patch.object(os, "lstat", return_value=fake_stat):
+            code, _out, err = _run(["--files", str(link)])
+        self.assertEqual(code, 2)
+        self.assertIn("not a file", err)
+        self.assertIn("link.md", err)
+        # Also verify with a real symlink when the platform permits creating one.
+        try:
+            link.symlink_to(target)
+        except OSError:  # pragma: no cover - unprivileged Windows host
+            return
+        code_real, _out_real, err_real = _run(["--files", str(link)])
+        self.assertEqual(code_real, 2)
+        self.assertIn("not a file", err_real)
 
 
 class SelectNamedFilesTest(unittest.TestCase):

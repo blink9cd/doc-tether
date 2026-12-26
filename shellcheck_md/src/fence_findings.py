@@ -71,9 +71,11 @@ _UNSAFE_NAME_CHARS = re.compile(r"[^A-Za-z0-9._-]")
 # early, which a bare "any indentation" closer test would do.
 _MAX_CLOSER_EXTRA_INDENT = 3
 
-_GCC_RE = re.compile(
+# Linear head matcher after parse_shellcheck_line strips the trailing " [SC<digits>]"
+# from the right, eliminating catastrophic backtracking over whitespace runs.
+_GCC_HEAD_RE = re.compile(
     r"^(?P<path>.*?):(?P<line>\d+):(?P<column>\d+):\s+"
-    r"(?P<severity>\w+):\s+(?P<message>.*?)\s+\[(?P<code>SC\d+)\]\s*$"
+    r"(?P<severity>\w+):\s+(?P<message>.*)$"
 )
 
 
@@ -306,7 +308,24 @@ def remap_column(block: ShellBlock, script_line: int, script_column: int) -> int
 
 def parse_shellcheck_line(line: str) -> _ParsedLine | None:
     """Parse one gcc-format shellcheck line, or None if it is not a finding."""
-    match = _GCC_RE.match(line)
+    stripped = line.rstrip()
+    if not stripped.endswith("]"):
+        return None
+    bracket = stripped.rfind("[")
+    if bracket <= 0:
+        return None
+    code = stripped[bracket + 1 : -1]
+    if not (
+        code.startswith("SC")
+        and len(code) > 2
+        and code[2:].isascii()
+        and code[2:].isdigit()
+    ):
+        return None
+    prefix = stripped[:bracket]
+    if not prefix[-1].isspace():
+        return None
+    match = _GCC_HEAD_RE.match(prefix.rstrip())
     if match is None:
         return None
     return _ParsedLine(
@@ -315,7 +334,7 @@ def parse_shellcheck_line(line: str) -> _ParsedLine | None:
         column=int(match["column"]),
         severity=match["severity"],
         message=match["message"],
-        code=match["code"],
+        code=code,
     )
 
 

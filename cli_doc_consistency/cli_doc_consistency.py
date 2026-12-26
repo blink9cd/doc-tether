@@ -46,8 +46,8 @@ unparseable ``--path``, a ``--doc`` with a directory ``--path`` or naming no fil
 undecodable target or doc, malformed config). A gating finding is never reported as
 a pass, and a run that examined no CLI prints ``NOTHING EXAMINED`` rather than passing
 silently; Check B's conservative rules mean a drift it cannot read with confidence is
-advisory, not gating. Output is ASCII-only so a redirected console cannot crash on a
-non-ASCII byte.
+advisory, not gating. Output uses UTF-8 streams and escapes terminal control characters
+so a redirected console cannot crash or be spoofed.
 
 Its config is read by ``pyproject_config``, which imports ``tomllib``, so this tool
 requires Python 3.11+.
@@ -57,7 +57,6 @@ from __future__ import annotations
 
 import argparse
 import ast
-import subprocess
 import sys
 from collections.abc import Sequence
 from pathlib import Path
@@ -75,7 +74,7 @@ import stdio_utf8  # noqa: E402 - import follows the sys.path bootstrap above
 # children, because the kill reaches only the direct child.
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "bounded_run"))
 
-import bounded_run  # noqa: E402 - import follows the sys.path bootstrap above
+import bounded_run  # noqa: E402,F401 - E402 follows bootstrap; F401 re-exported for tests
 
 # nothing_examined is the shared library owning the one wording for "the exclude set
 # pruned every candidate, so this result verifies nothing", resolved from this file's
@@ -110,7 +109,6 @@ from clidoc_model import (  # noqa: E402,F401 - E402 follows the bootstrap; F401
 
 # Scope: the config read, the discovery walk, and the follow into other modules.
 from clidoc_targets import (  # noqa: E402 - import follows the sys.path bootstrap above
-    _MD_SUFFIX,
     _PY_SUFFIX,
     _read_source,
     _read_text,
@@ -123,6 +121,7 @@ from clidoc_targets import (  # noqa: E402 - import follows the sys.path bootstr
     parser_predicate,
     read_config_excludes,
     read_config_switches,
+    resolve_doc_path as _resolve_doc_path,
 )
 
 # The AST reader: the predicate type and default are used here; the rest are re-exports.
@@ -197,49 +196,14 @@ from clidoc_report import (  # noqa: E402,F401 - E402 follows the bootstrap; F40
     _verdict_name,
     format_report,
 )
-from clidoc_render import help_memory_limit, scrubbed_help_env  # noqa: E402 - bootstrap
-
-
-# Per-call timeout for the live --help render, so a hung tool cannot wedge the gate.
-_HELP_TIMEOUT_SECONDS = 30.0
-
-
-def _ascii_line(text: str) -> str:
-    """*text* as one stripped ASCII line: non-ASCII escaped, so any console can print it."""
-    return text.strip().encode("ascii", "backslashreplace").decode("ascii")
-
-
-def _failed_render(returncode: int, stderr: str) -> RenderFailure:
-    """A failed render's reason: its exit status and first non-blank stderr line."""
-    first = next((line for line in stderr.splitlines() if line.strip()), "")
-    reason = f"exit status {returncode}"
-    return RenderFailure(f"{reason}: {_ascii_line(first)}" if first else reason)
-
-
-def _render_help(tool_path: Path, python: str) -> str | RenderFailure:
-    """Run ``<python> <tool_path> --help`` and return its stdout, or why it failed.
-
-    This executes the target, which is why only explicit ``--run-help`` reaches it.
-
-    A missing interpreter, an import error in the tool, or a timeout all yield a
-    :class:`RenderFailure` so Check B falls back to the source's literal defaults, and
-    says so, rather than crashing.
-    """
-    try:
-        # Absolute, because the child runs in the tool's folder: a caller-relative path
-        # (every relative --path) would name a file that is not there from that cwd.
-        proc = bounded_run.run_bounded(
-            [python, str(tool_path.resolve()), "--help"],
-            timeout=_HELP_TIMEOUT_SECONDS,
-            cwd=str(tool_path.parent),
-            env=scrubbed_help_env(),
-            memory_limit=help_memory_limit(),
-        )
-    except (OSError, subprocess.SubprocessError) as exc:
-        return RenderFailure(f"could not run: {_ascii_line(type(exc).__name__)}")
-    if proc.returncode != 0:
-        return _failed_render(proc.returncode, proc.stderr)
-    return proc.stdout
+from clidoc_render import (  # noqa: E402,F401 - E402 follows bootstrap; F401 re-exports
+    HELP_TIMEOUT_SECONDS as _HELP_TIMEOUT_SECONDS,
+    _failed_render,
+    ascii_line as _ascii_line,
+    help_memory_limit,
+    render_help_bounded as _render_help,
+    scrubbed_help_env,
+)
 
 
 def analyze_file(
@@ -300,8 +264,10 @@ def build_parser() -> argparse.ArgumentParser:
             "the AST; a missing companion doc gates unless --allow-missing-doc is "
             "passed), and Check C (stated floor vs version-gated imports). Two "
             "opt-ins: --run-help executes '<python> <tool> --help' with a scrubbed "
-            "environment and a memory bound to compare documented defaults (a "
-            "pyproject.toml cannot enable execution without the explicit flag). "
+            "environment, a bounded output cap, and a memory bound (enforced on macOS "
+            "and Linux; Windows enforces timeout and output-size bounds only) to compare "
+            "documented defaults (a pyproject.toml cannot enable execution without the "
+            "explicit flag). "
             "--check-positionals / check_positionals adds Check D (no positional CLI "
             "arguments). The nearest pyproject.toml at or above --path supplies "
             "[tool.cli_doc_consistency], whose exclude is unioned with any --exclude. "
@@ -354,8 +320,8 @@ def build_parser() -> argparse.ArgumentParser:
         "--no-run-help",
         action="store_true",
         default=None,
-        help="Never execute the target, whatever the scanned tree's own config says; "
-        "use it to scan a tree you do not trust.",
+        help="Never execute the target; retained for explicit refusal and cannot be "
+        "combined with --run-help.",
     )
     parser.add_argument(
         "--check-positionals",
@@ -373,19 +339,21 @@ def _analyze_targets(
     *,
     switches: ConfigSwitches = ConfigSwitches(run_help=False, check_positionals=False),
     doc: Path | None = None,
+    scan_root: Path | None = None,
     allow_missing_doc: bool = False,
 ) -> dict[Path, list[Finding]]:
     """Read, parse, and analyze each discovered CLI file against its doc.
 
     The doc is *doc* when given (``main`` allows it only for a single-file ``--path``),
-    else the sibling ``<name>.md``.
+    else the sibling ``<name>.md``, else (for a directory scan under *scan_root*) the
+    nearest ``README.md`` up to *scan_root*.
     """
     results: dict[Path, list[Finding]] = {}
     cache: FactsCache = {}  # one facts cache for the run, as discovery keeps per walk
     for py_path in targets:
         tree = parse_source(py_path, _read_source)
         is_parser = parser_predicate(py_path, _read_source, tree=tree, cache=cache)
-        md_path = doc if doc is not None else py_path.with_suffix(_MD_SUFFIX)
+        md_path = _resolve_doc_path(py_path, explicit_doc=doc, scan_root=scan_root)
         md_text = _read_doc(md_path) if md_path.is_file() else None
         results[py_path] = analyze_file(
             py_path,
@@ -404,11 +372,13 @@ def _analyze_targets(
 
 
 def _read_doc(md_path: Path) -> str:
-    """The doc's text; one that is not UTF-8 is a :class:`TargetError` (exit 2)."""
+    """The doc's text; an unreadable or non-UTF-8 doc is a :class:`TargetError` (exit 2)."""
     try:
         return _read_text(md_path)
     except UnicodeDecodeError as exc:
         raise TargetError(f"cannot decode {md_path} as UTF-8: {exc}") from exc
+    except OSError as exc:
+        raise TargetError(f"cannot read {md_path}: {exc}") from exc
 
 
 def _discover(path: Path, excludes: Sequence[Path]) -> tuple[list[Path], int]:
@@ -429,6 +399,8 @@ def _usage_error(path: Path, doc: str | None) -> str | None:
     """Why *path* / *doc* cannot be checked as given, or None when they can."""
     if not path.exists():
         return f"--path does not exist: {path}"
+    if not path.is_dir() and not path.is_file():
+        return f"--path is not a regular file or directory: {path}"
     if path.is_file() and path.suffix != _PY_SUFFIX:
         return f"--path is not a Python file: {path}"
     if doc is None:
@@ -454,6 +426,11 @@ def _effective_switches(args: argparse.Namespace, path: Path) -> ConfigSwitches:
     )
 
 
+def _print_error(message: str) -> None:
+    """Print an escaped ``ERROR:`` line to stderr."""
+    print(f"ERROR: {stdio_utf8.spell_unsafe(message)}", file=sys.stderr)
+
+
 def main(argv: list[str] | None = None) -> int:
     """Discover CLI files, run the checks, report; return 0/1/2."""
     # Piped stdout inherits the locale code page (cp1252 on Windows), which cannot
@@ -464,15 +441,19 @@ def main(argv: list[str] | None = None) -> int:
     path = Path(args.path)
     problem = _usage_error(path, args.doc)
     if problem is not None:
-        print(f"ERROR: {problem}", file=sys.stderr)
+        _print_error(problem)
         return 2
     try:
         config_excludes = read_config_excludes(path)
         switches = _effective_switches(args, path)
     except ConfigError as exc:
-        print(f"ERROR: {exc}", file=sys.stderr)
+        _print_error(str(exc))
         return 2
-    excludes = [*config_excludes, *(Path(e).resolve() for e in args.exclude)]
+    try:
+        excludes = [*config_excludes, *(Path(e).resolve() for e in args.exclude)]
+    except (OSError, RuntimeError, ValueError) as exc:
+        _print_error(f"cannot resolve --exclude path: {exc}")
+        return 2
     try:
         targets, hidden = _discover(path, excludes)
         if path.is_file() and not targets:
@@ -484,10 +465,11 @@ def main(argv: list[str] | None = None) -> int:
             sys.executable,
             switches=switches,
             doc=Path(args.doc) if args.doc is not None else None,
+            scan_root=path if path.is_dir() else None,
             allow_missing_doc=bool(args.allow_missing_doc),
         )
     except TargetError as exc:
-        print(f"ERROR: {exc}", file=sys.stderr)
+        _print_error(str(exc))
         return 2
     print(format_report(results, parser.prog, as_json=bool(args.json), hidden=hidden))
     gating = any(f.severity == SEVERITY_GATING for fs in results.values() for f in fs)

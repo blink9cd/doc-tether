@@ -20,9 +20,45 @@ on the path. Defines a class only; writes nothing until argparse prints a messag
 
 from __future__ import annotations
 
+import argparse
+import math
 from typing import Protocol
 
 import stdio_utf8
+
+CLI_EPILOG = (
+    "Prerequisite: a shellcheck executable. Without --shellcheck, the one installed beside "
+    "this Python (where the shellcheck-py package puts it) is used if present, else "
+    "shellcheck on PATH. Give either --root, to lint every Markdown file found under it, "
+    "or --files, to lint the files named; not both. --files must be last: every argument "
+    "after it is a file name, never an option, so a pre-commit hook ends its command "
+    "with --files and the staged files it appends are the ones linted. Each Markdown "
+    "file's nearest .shellcheckrc (or shellcheckrc) is copied beside the scripts lifted "
+    "from it, where shellcheck finds it; SHELLCHECK_OPTS still applies, and one that changes the output format is a "
+    "could-not-run, never a clean result. "
+    "The extracted scripts are split across as many shellcheck calls as the "
+    "command-line ceiling requires, and --timeout-seconds bounds each of them, so "
+    "a split run can take a multiple of it; exceeding it is the same "
+    "could-not-run (exit 2) as a missing executable, never a clean result. "
+    "Each block also gets shell_lint's SL004 check (a mktemp given no template). "
+    "Exit codes: 0 = clean; 1 = findings reported; 2 = untrusted "
+    "pyproject config ([tool.shellcheck_md] malformed or unreadable), a "
+    "--files entry that is not a file, a Markdown file that cannot be read as UTF-8, "
+    "a temporary script that cannot be written, or shellcheck could not be run or reached no verdict (missing, unable to start, "
+    "over a time or memory bound, or an exit status of 2 or more; the findings already reported are "
+    "printed first)."
+)
+
+
+def positive_timeout(value: str) -> float:
+    """Parse *value* as a finite positive float for ``--timeout-seconds``."""
+    try:
+        parsed = float(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"invalid float value: {value!r}") from exc
+    if not math.isfinite(parsed) or parsed <= 0.0:
+        raise argparse.ArgumentTypeError("must be a finite positive number")
+    return parsed
 
 
 class MessageSink(Protocol):

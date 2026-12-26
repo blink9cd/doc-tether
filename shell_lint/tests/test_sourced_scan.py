@@ -50,6 +50,15 @@ class TestReadTextCapped(unittest.TestCase):
                 path.write_text("abcdefgh", encoding="utf-8", newline="\n")
                 self.assertEqual(shell_lint.read_text_capped(path), "abcd")
 
+    def test_cap_splitting_multibyte_utf8_decodes_prefix(self) -> None:
+        """L22: hitting the byte cap mid-character must not drop the whole file."""
+        with mock.patch.object(shell_lint, "SOURCED_SCAN_BYTES", 4):
+            with TemporaryDirectory() as tmp:
+                path = Path(tmp) / "a.sh"
+                # 3 ASCII bytes + 3-byte UTF-8 char (U+2603) -> cap=4 cuts mid-char.
+                path.write_bytes("abc\u2603tail".encode("utf-8"))
+                self.assertEqual(shell_lint.read_text_capped(path), "abc")
+
 
 class TestScanSourcedScripts(unittest.TestCase):
     """The per-file scan collects across subjects and skips what it cannot read."""

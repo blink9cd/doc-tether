@@ -219,7 +219,11 @@ class AstExitCodesTest(unittest.TestCase):
         self.assertFalse(mod._is_sys_exit(first_call("exit(1)").func))
 
     def test_int_constants_excludes_bool(self) -> None:
-        self.assertEqual(mod._int_constants(first_expr_value("[0, 2, True]")), {0, 2})
+        self.assertEqual(
+            mod._int_constants(first_expr_value("0 if a else (2 if b else True)")),
+            {0, 2},
+        )
+        self.assertEqual(mod._int_constants(first_expr_value("[0, 2, True]")), set())
 
     def test_ast_exit_codes_from_main_and_sysexit(self) -> None:
         tree = parse_module(

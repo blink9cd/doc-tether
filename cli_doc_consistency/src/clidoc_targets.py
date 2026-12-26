@@ -23,7 +23,7 @@ Entry point assumptions
 -----------------------
 Reads the filesystem (a directory walk, the config read, and the modules a parser class
 is resolved through) through injected seams, so
-tests never touch the real tree. No streams and no subprocesses. The two sibling
+tests never touch the real tree. No streams and no subprocesses. The three sibling
 libraries it needs are bootstrapped here rather than inherited from the parent's
 ``sys.path`` inserts, so importing this module on its own needs no import order.
 """
@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import ast
 import os
+import stat
 import sys
 import tokenize
 from collections.abc import Callable, Sequence
@@ -91,6 +92,9 @@ _PY_SUFFIX = ".py"
 
 
 _MD_SUFFIX = ".md"
+
+
+_README_NAME = "README.md"
 
 
 _TEST_PREFIX = "test_"
@@ -200,8 +204,56 @@ def read_config_switches(
 # ---------------------------------------------------------------------------
 # Orchestration.
 # ---------------------------------------------------------------------------
+#: Maximum bytes read from any single ``.py`` or ``.md`` file (10 MiB).
+MAX_FILE_BYTES = 10 * 1024 * 1024
+
+
+def _check_regular_file(path: Path) -> None:
+    """Verify *path* is a regular file within :data:`MAX_FILE_BYTES` before opening it."""
+    info = path.stat()
+    if not stat.S_ISREG(info.st_mode):
+        raise OSError(f"not a regular file: {path}")
+    if info.st_size > MAX_FILE_BYTES:
+        raise OSError(f"file exceeds {MAX_FILE_BYTES} bytes: {path}")
+
+
+def _safe_resolve(path: Path) -> Path | None:
+    """Resolve *path*, returning None on symlink loops or OS errors."""
+    try:
+        return path.resolve()
+    except (OSError, RuntimeError, ValueError):
+        return None
+
+
+def _safe_is_under(path: Path, excludes: Sequence[Path]) -> bool:
+    """Whether *path* is under *excludes*, failing closed (skipped) on resolve errors."""
+    try:
+        return pyproject_config.is_under(path, excludes)
+    except (OSError, RuntimeError, ValueError):
+        return True
+
+
+def _is_safe_walk_file(candidate: Path, walk_root: Path) -> bool:
+    """True when *candidate* is a regular file that does not escape *walk_root*."""
+    try:
+        linfo = candidate.lstat()
+    except OSError:
+        return False
+    if stat.S_ISLNK(linfo.st_mode):
+        target = _safe_resolve(candidate)
+        if target is None or (target != walk_root and walk_root not in target.parents):
+            return False
+        try:
+            info = candidate.stat()
+        except OSError:
+            return False
+        return stat.S_ISREG(info.st_mode)
+    return stat.S_ISREG(linfo.st_mode)
+
+
 def _read_text(path: Path) -> str:
     """Read a doc as UTF-8; an undecodable one raises :class:`UnicodeDecodeError`."""
+    _check_regular_file(path)
     return path.read_text(encoding="utf-8")
 
 
@@ -211,6 +263,7 @@ def _read_source(path: Path) -> str:
     An undecodable file raises :class:`UnicodeDecodeError`, and a malformed cookie a
     :class:`SyntaxError`, which the callers below turn into a skip or an exit 2.
     """
+    _check_regular_file(path)
     with tokenize.open(path) as handle:
         return handle.read()
 
@@ -284,7 +337,8 @@ def _module_candidates(importer: Path, module: str) -> tuple[Path, ...]:
     """
     if "." in module:
         return ()
-    here = importer.parent
+    resolved = _safe_resolve(importer)
+    here = (resolved if resolved is not None else importer).parent
     filename = module + _PY_SUFFIX
     found = (
         here / filename,
@@ -356,6 +410,37 @@ def followed_trees(
     return tuple(trees)
 
 
+def resolve_doc_path(
+    py_path: Path,
+    *,
+    explicit_doc: Path | None = None,
+    scan_root: Path | None = None,
+) -> Path:
+    """The Markdown doc paired with *py_path*.
+
+    Precedence: *explicit_doc* (``--doc``), then sibling ``<name>.md``, then (during a
+    directory scan rooted at *scan_root*) the nearest ``README.md`` from *py_path*'s
+    folder up to *scan_root* inclusive, else the missing sibling ``<name>.md``.
+    """
+    if explicit_doc is not None:
+        return explicit_doc
+    sibling = py_path.with_suffix(_MD_SUFFIX)
+    if sibling.is_file() or scan_root is None:
+        return sibling
+    start = py_path.parent.resolve()
+    root = scan_root.resolve()
+    if start != root and root not in start.parents:
+        return sibling
+    cur = start
+    while True:
+        candidate = cur / _README_NAME
+        if candidate.is_file():
+            return candidate
+        if cur == root:
+            return sibling
+        cur = cur.parent
+
+
 def discover_cli_files(
     path: Path, excludes: Sequence[Path], *, read_text: Callable[[Path], str]
 ) -> list[Path]:
@@ -371,6 +456,9 @@ def discover_cli_files(
         tree = parse_source(path, read_text)
         is_parser = parser_predicate(path, read_text, tree=tree, cache=cache)
         return [path] if is_cli_module(tree, is_parser) else []
+    walk_root = _safe_resolve(path)
+    if walk_root is None:
+        raise TargetError(f"cannot resolve {path}")
     found: list[Path] = []
     for dirpath, dirnames, filenames in os.walk(path):
         here = Path(dirpath)
@@ -380,13 +468,15 @@ def discover_cli_files(
             if d not in _DEFAULT_EXCLUDE_DIRS
             and not venv_prune.is_virtualenv(here / d)
             and not nested_checkout.is_nested_checkout(here / d)
-            and not pyproject_config.is_under(here / d, excludes)
+            and not _safe_is_under(here / d, excludes)
         ]
         for name in filenames:
             candidate = here / name
             if candidate.suffix != _PY_SUFFIX or name.startswith(_TEST_PREFIX):
                 continue
-            if pyproject_config.is_under(candidate, excludes):
+            if not _is_safe_walk_file(candidate, walk_root):
+                continue
+            if _safe_is_under(candidate, excludes):
                 continue
             # Through the walk's cache: a module already read as another file's import
             # is not read again, and one that could not be read is skipped either way.

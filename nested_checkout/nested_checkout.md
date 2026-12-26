@@ -22,15 +22,25 @@ not ignored, was still walked.
 | Name | Returns |
 | --- | --- |
 | `MARKER` | `".git"`, the entry that marks a checkout's top |
-| `is_nested_checkout(directory)` | `True` when *directory* holds a `.git` entry, a file or a directory |
+| `VOLUME_METADATA_DIRS` | the names of the system folders macOS keeps at a volume's root |
+| `is_nested_checkout(directory)` | `True` when *directory* holds a real `.git` directory or a regular `.git` file with a `gitdir:` pointer |
 | `is_under_nested_checkout(path, root)` | `True` when a directory strictly below *root*, at or above *path*'s parent, is a checkout |
 
-- **A `.git` directory** marks a clone; **a `.git` file** marks a linked worktree (it
-  holds a `gitdir:` pointer). Both count, because both are a separate copy of a tree.
-- **Presence is the contract.** The file's pointer is not parsed: a stricter check could
-  only miss a real checkout and walk it.
+- **A real `.git` directory** marks a clone; **a regular `.git` file** starting with a
+  non-empty, NUL-free `gitdir:` pointer marks a linked worktree (or submodule). Both
+  count, because both are a separate copy of a tree.
+- **Verified without following symlinks.** Inspection uses `os.lstat` (plus
+  `O_NOFOLLOW | O_NONBLOCK` and `os.fstat` when reading a `.git` file), so symlinked or
+  non-regular `.git` entries and empty or bogus decoy files are refused rather than
+  followed or trusted.
 - **Both are pure queries.** They read paths and write nothing. A missing path reads as
   not a checkout.
+- **An unreadable directory raises**, so a walk never drops one in silence, with one
+  exception: a folder named in `VOLUME_METADATA_DIRS` that refuses the look is not a
+  checkout. macOS keeps those at the root of every mounted volume, some of them root-only
+  (`.fseventsd`), so a worktrees folder on its own volume puts them in a walk's path.
+  A plain `os.walk` then skips a folder it cannot list; a caller whose `onerror` raises
+  still refuses it.
 - **A path not strictly below *root*** (outside it, or *root* itself) is never under a
   nested checkout, and nothing at or above *root* is ever examined.
 

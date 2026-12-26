@@ -27,6 +27,10 @@ whether a file exists; starts no process and writes no stream.
 
 from __future__ import annotations
 
+import os
+import posixpath
+import shutil
+import sys
 from collections.abc import Sequence
 from pathlib import Path
 
@@ -55,6 +59,13 @@ _STATUS_PARTIAL = 2
 
 # What each status past "partial" means, for the message that names it.
 _STATUS_MEANINGS = {3: "bad syntax or options", 4: "an unknown output format"}
+
+# Executables that hand their command line to cmd.exe on Windows, and the metacharacters
+# cmd.exe interprets even inside double quotes or bare tokens.
+_CMD_SHIM_SUFFIXES = frozenset({".cmd", ".bat"})
+_CMD_EXECUTABLES = frozenset({"cmd", "cmd.exe"})
+_CMD_METACHARS = frozenset('&^%!()<>|"\r\n')
+_DEFAULT_PATHEXT = ".COM;.EXE;.BAT;.CMD"
 
 
 class CouldNotRun(Exception):
@@ -100,6 +111,128 @@ def resolve_default_shellcheck(
     return fallback
 
 
+def _is_explicit_path(executable: str) -> bool:
+    """True when *executable* is absolute or contains a path separator."""
+    if os.path.isabs(executable) or os.sep in executable:
+        return True
+    return os.altsep is not None and os.altsep in executable
+
+
+def resolve_shellcheck(executable: str, *, platform: str | None = None) -> str:
+    """Resolve bare *executable* on PATH once, excluding Windows CWD matches.
+
+    An explicit path (absolute or containing a separator) is returned unchanged. When a
+    bare name cannot be resolved, returns *executable* unchanged so spawning it still
+    raises ``FileNotFoundError`` for the standard exit-2 diagnostic.
+    """
+    if _is_explicit_path(executable):
+        return executable
+    active_platform = sys.platform if platform is None else platform
+    if active_platform != "win32":
+        return shutil.which(executable) or executable
+    pathext = [
+        ext
+        for ext in os.environ.get("PATHEXT", _DEFAULT_PATHEXT).split(os.pathsep)
+        if ext
+    ]
+    has_ext = Path(executable).suffix.lower() in {ext.lower() for ext in pathext}
+    candidates = [executable] if has_ext else [executable + ext for ext in pathext]
+    for raw_entry in os.environ.get("PATH", "").split(os.pathsep):
+        entry = raw_entry.strip().strip('"')
+        if not entry or entry == ".":
+            continue
+        for candidate in candidates:
+            full = os.path.join(entry, candidate)
+            if os.path.isfile(full):
+                return full
+    return executable
+
+
+def _strip_windows_drive(text: str) -> tuple[str, str]:
+    """Split a leading ``X:`` drive prefix from *text*, lowercasing the drive."""
+    if len(text) >= 2 and text[1] == ":" and text[0].isalpha():
+        return text[:2].lower(), text[2:]
+    return "", text
+
+
+def _normalize_windows_component(component: str) -> str:
+    """Strip NTFS ADS ``:stream`` and Windows trailing dots/spaces; keep ``.`` / ``..``."""
+    if component in (".", ".."):
+        return component
+    return component.split(":", 1)[0].rstrip(" .").lower()
+
+
+def _normalized_windows_basename(executable: str) -> str:
+    """Normalized final filename component of *executable* for Windows cmd-shim checks."""
+    cleaned = executable.strip().strip('"').replace("\\", "/").rstrip("/")
+    if not cleaned:
+        return ""
+    if "/" not in cleaned:
+        _, cleaned = _strip_windows_drive(cleaned)
+    return _normalize_windows_component(cleaned.rsplit("/", 1)[-1])
+
+
+def _normalized_windows_path(raw: str) -> str:
+    """Normalize a Windows executable path for ``%COMSPEC%`` comparison."""
+    text = raw.strip().strip('"').replace("\\", "/")
+    if text.startswith(("//?/", "//./")):
+        text = text[4:]
+    prefix, text = _strip_windows_drive(text)
+    parts = [
+        norm for part in text.split("/") if (norm := _normalize_windows_component(part))
+    ]
+    joined = "/".join(parts)
+    if prefix:
+        return f"{prefix}{posixpath.normpath('/' + joined)}"
+    return posixpath.normpath(joined)
+
+
+def is_cmd_invoked_executable(executable: str, *, comspec: str | None = None) -> bool:
+    """True when *executable* is a ``.cmd``/``.bat`` shim, ``cmd.exe``, or ``%COMSPEC%``."""
+    name = _normalized_windows_basename(executable)
+    if not name:
+        return False
+    if any(name.endswith(suffix) for suffix in _CMD_SHIM_SUFFIXES):
+        return True
+    if name in _CMD_EXECUTABLES:
+        return True
+    env_comspec = os.environ.get("COMSPEC", "") if comspec is None else comspec
+    if env_comspec:
+        norm_comspec = _normalized_windows_path(env_comspec)
+        norm_exe = _normalized_windows_path(executable)
+        if norm_exe == norm_comspec:
+            return True
+        if (
+            "/" not in executable
+            and "\\" not in executable
+            and name == _normalized_windows_basename(env_comspec)
+        ):
+            return True
+    return False
+
+
+def reject_cmd_shim_metachars(
+    shellcheck: str,
+    script_paths: Sequence[Path],
+    *,
+    comspec: str | None = None,
+) -> None:
+    """Raise :class:`CouldNotRun` if a cmd.exe-parsed executable would receive cmd metachars."""
+    if not is_cmd_invoked_executable(shellcheck, comspec=comspec):
+        return
+    if any(char in _CMD_METACHARS for char in shellcheck):
+        raise CouldNotRun(
+            f"refusing to invoke cmd.exe-parsed executable {shellcheck!r} "
+            "containing cmd.exe metacharacters"
+        )
+    for path in script_paths:
+        if any(char in _CMD_METACHARS for char in str(path)):
+            raise CouldNotRun(
+                f"refusing to invoke cmd.exe-parsed executable {shellcheck!r} with a "
+                "path containing cmd.exe metacharacters"
+            )
+
+
 def build_shellcheck_args(shellcheck: str, script_paths: Sequence[Path]) -> list[str]:
     """The exact argv one shellcheck invocation receives.
 
@@ -107,9 +240,12 @@ def build_shellcheck_args(shellcheck: str, script_paths: Sequence[Path]) -> list
     sizes each batch against this function's output with no paths, so a flag added here
     is charged to every batch automatically instead of quietly eating into the budget. A
     project's rc file travels as a file beside the scripts, not as a flag (see
-    ``shellcheck_scratch``).
+    ``shellcheck_scratch``). Inserts ``--`` before script paths so a leading ``-`` cannot
+    be parsed as an option, and refuses cmd.exe metacharacters when invoking a
+    ``.cmd``/``.bat`` shim, ``cmd.exe``, or ``%COMSPEC%``.
     """
-    return [shellcheck, GCC_FORMAT_FLAG, *(str(p) for p in script_paths)]
+    reject_cmd_shim_metachars(shellcheck, script_paths)
+    return [shellcheck, GCC_FORMAT_FLAG, "--", *(str(p) for p in script_paths)]
 
 
 def chunk_script_paths(

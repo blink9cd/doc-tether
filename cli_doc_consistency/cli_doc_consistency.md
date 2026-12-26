@@ -4,8 +4,9 @@ Catch doc-vs-code drift in Python `argparse` CLI tools, deterministically: the
 drift class that lint, tests, and coverage do not catch. Point it at a `.py`
 file or a directory (`--path`); it discovers CLI files (a `.py` that constructs
 an `argparse.ArgumentParser` or a class deriving from it, such as
-`stdio_utf8.EscapingArgumentParser`), pairs each with its sibling `<name>.md` (or,
-for a single-file `--path`, the doc `--doc` names), and runs the checks below. Exit
+`stdio_utf8.EscapingArgumentParser`), pairs each with its doc (explicit `--doc` for a
+single-file `--path`, else its sibling `<name>.md`, else during a directory scan the
+nearest `README.md` up to `--path`), and runs the checks below. Exit
 `0` (clean) / `1` (a gating finding) / `2` (could not run). What is guaranteed: a
 gating finding is never reported as a pass, a target it cannot read is exit `2` rather
 than a skipped check, and a run that examined no CLI says `NOTHING EXAMINED` instead of
@@ -133,7 +134,8 @@ several subcommands (e.g. `--pat`, `--server-url`) is accepted.
 
 Gating (hard-fail) findings:
 
-- no companion `.md` beside the CLI: a discovered argparse CLI must ship
+- no companion `.md` beside the CLI (and, during a directory scan, no `README.md`
+  in the CLI's folder or an ancestor up to `--path`): a discovered argparse CLI must ship
   its doc (pass `--allow-missing-doc` to downgrade this one finding to advisory, or
   name a doc of another name with `--doc` when `--path` is a single file);
 - an option present in the parser but absent from every arguments table and
@@ -228,7 +230,7 @@ python cli_doc_consistency.py --path PATH [--exclude PATH ...] [--json] [--allow
 | `--json` | no | off | Emit a machine-readable JSON report. |
 | `--allow-missing-doc` | no | off | Downgrade a missing companion `.md` from gating to advisory. |
 | `--doc PATH` | no | none | The doc to check instead of the sibling `<name>.md` (a README, say). Needs `--path` to name one CLI file: with a directory it exits `2`, and so does a `--doc` that does not exist. |
-| `--run-help` | no | off | Executes `<python> <tool> --help` with a scrubbed environment and a memory bound to compare documented defaults (see the security note above). Required explicitly; `pyproject.toml` cannot enable execution alone. |
+| `--run-help` | no | off | Executes `<python> <tool> --help` with a scrubbed environment, a bounded output cap, and a memory bound (enforced on macOS and Linux; Windows enforces timeout and output-size bounds only) to compare documented defaults (see the security note above). Required explicitly; `pyproject.toml` cannot enable execution alone. |
 | `--no-run-help` | no | off | Never execute the target. Retained for explicit refusal; cannot be combined with `--run-help`. |
 | `--check-positionals` | no | off | Run Check D (no positional CLI arguments). Also on with `check_positionals = true`. |
 
@@ -251,12 +253,14 @@ nested project's pyproject replaces the root's table, it does not add to it). It
 | `run_help` | boolean | Validated as a TOML boolean, but does not enable execution on its own because this file sits in the scanned tree. Pass `--run-help` explicitly on the command line to execute each CLI's `--help`. |
 | `check_positionals` | boolean | `true` turns `--check-positionals` on. |
 
-A flag turns its switch on even where the key is absent or `false`. `--no-run-help` is
-the one way to turn a key off from the command line, and it exists because the tree
-under scan supplies the config. A `pyproject.toml` the walk finds but cannot
-parse, an `exclude` that is not a list of strings, or a switch that is not a TOML
-boolean (a quoted `"true"` or a `1`) stops the run with `ERROR:` on stderr and exit `2`,
-rather than running with the setting silently dropped.
+`--check-positionals` turns Check D on even where the key is absent or `false`.
+`run_help = true` in `pyproject.toml` does not enable execution on its own because the
+tree under scan supplies the config; pass `--run-help` explicitly to execute targets, or
+`--no-run-help` as an explicit refusal (cannot be combined with `--run-help`). A
+`pyproject.toml` the walk finds but cannot parse, an `exclude` that is not a list of
+strings, or a switch that is not a TOML boolean (a quoted `"true"` or a `1`) stops the
+run with `ERROR:` on stderr and exit `2`, rather than running with the setting silently
+dropped.
 
 Because of the nearest-file rule above, a repository that wants a switch on everywhere
 sets it in the root `pyproject.toml` and repeats it in every nested project's.

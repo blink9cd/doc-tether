@@ -44,7 +44,10 @@ a shell shebang (`#!/bin/sh`, `#!/usr/bin/env bash`, …). Default dirs (`.git`,
 
 Exit codes: `0` clean · `1` findings reported · `2` usage error (missing/non-existent `--path`)
 or `shellcheck` could not be run (not found, outlasted `--timeout-seconds`, or the OS refused
-its command line).
+its command line). Exit `2` also covers invalid `--path`/`--exclude`, untrusted
+`pyproject.toml`, exceeding the 2 GiB memory limit, and `CouldNotRun` conditions
+(such as `SHELLCHECK_OPTS` set in the environment, status/output disagreement, or `cmd.exe`
+metacharacters with a `.cmd`/`.bat` shim).
 
 The bound sits on the `shellcheck` call itself, because an outer deadline can only fire
 *between* calls and never interrupts the one already in flight. `shellcheck` is a fast
@@ -233,6 +236,13 @@ No table or no key means no standing excludes. A malformed `pyproject.toml` (inv
 non-list `exclude`, non-string entry) is exit 2: config that cannot be trusted must stop the
 gate, not silently shrink it.
 
+### `.shellcheckrc` trust boundary
+
+`shellcheck` itself walks up from each linted file for a `.shellcheckrc` file. Directives in
+an untrusted repository's `.shellcheckrc` (such as `disable=...` or `external-sources=true`)
+affect what `shellcheck` reads and reports, so only lint trees whose `.shellcheckrc` you
+trust (or inspect `.shellcheckrc` files before gating an untrusted checkout).
+
 ## When the excludes hide everything: `NOTHING EXAMINED`
 
 The count is measured against the **non-ignored** candidate set, so the caveat stays true to
@@ -240,7 +250,7 @@ its own wording: it names `[tool.shell_lint]` as the hider, and an ignored file 
 candidate for that table to hide. A folder holding nothing but ignored scripts therefore
 reports a plain zero rather than blaming the config for git's decision.
 
-A bare `0 file(s) checked` + `PASS` cannot be told apart from a verified-clean run, so an
+A bare `Checked 0 file(s): 0 finding(s).` with exit `0` cannot be told apart from a verified-clean run, so an
 `exclude` entry broader than its author meant would report a clean run indefinitely for a
 tree nobody is checking. When the effective exclude set prunes **every** candidate under
 `--path`, the report therefore says outright that it verified nothing, and names how many
@@ -252,7 +262,7 @@ NOTHING EXAMINED: all 3 candidate file(s) under --path were pruned by the exclud
 ```
 
 The verdict deliberately stays `PASS`: every standing exclusion is intentional, so failing
-on one would break a whole-tree sweep. The wording and the when-to-speak rule are not this
+on one would break a whole-tree sweep (exit status `0`). The wording and the when-to-speak rule are not this
 tool's own: they come from the shared `nothing_examined` library, so every
 discovery-based gate says this identically. See `nothing_examined.md` for the rationale.
 

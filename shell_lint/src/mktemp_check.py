@@ -69,17 +69,16 @@ _PUNCTUATION: Final = frozenset("();<>|&")
 _REDIRECT: Final = frozenset("<>")
 
 
-def _inside_string(prefix: str) -> bool:
-    """True when the end of *prefix* sits inside a quoted string, not a substitution.
+def _advance_string_state(text: str, cursor: int, target: int, stack: list[str]) -> int:
+    """Advance quote/substitution *stack* from *cursor* to *target* in one forward pass.
 
     ``echo "run; mktemp"`` holds the word as data, while ``"$(mktemp -d)"`` runs it: the
     ``$(`` opens a fresh command context even inside double quotes. Backslash escapes
     are honored outside single quotes, as in :func:`strip_comment`.
     """
-    stack: list[str] = []
-    index = 0
-    while index < len(prefix):
-        char = prefix[index]
+    index = cursor
+    while index < target:
+        char = text[index]
         top = stack[-1] if stack else ""
         if top == "'":
             if char == "'":
@@ -90,13 +89,13 @@ def _inside_string(prefix: str) -> bool:
             stack.pop()
         elif char == ")" and top == "(":
             stack.pop()
-        elif prefix.startswith("$(", index):
+        elif text.startswith("$(", index):
             stack.append("(")
             index += 1
         elif char in '"`' or (char == "'" and top != '"'):
             stack.append(char)
         index += 1
-    return bool(stack) and stack[-1] in "'\""
+    return index
 
 
 def _argument_words(rest: str) -> list[str] | None:
@@ -169,8 +168,12 @@ def _directive_reason(comment: str) -> str | None:
 def _bare_uses_on_line(code: str) -> int:
     """How many bare ``mktemp`` calls the comment-free *code* line makes."""
     count = 0
+    stack: list[str] = []
+    cursor = 0
     for match in _MKTEMP_RE.finditer(code):
-        if _inside_string(code[: match.start("kw")]):
+        start = match.start("kw")
+        cursor = _advance_string_state(code, cursor, start, stack)
+        if stack and stack[-1] in "'\"":
             continue
         words = _argument_words(code[match.end("kw") :])
         if words is not None and is_bare_mktemp(words):

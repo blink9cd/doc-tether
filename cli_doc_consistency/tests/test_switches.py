@@ -228,6 +228,60 @@ class MainSwitchesTest(unittest.TestCase):
         self.assertEqual(code, 2)
         self.assertIn("check_positionals", err)
 
+    def test_directory_scan_falls_back_to_folder_readme_when_sibling_md_absent(
+        self,
+    ) -> None:
+        root = self._tool_dir()
+        (root / "tool.md").unlink()
+        code, out, _e = self._run(["--path", str(root)])
+        self.assertEqual(code, 0, out)
+        self.assertIn("FINAL RESULT: PASS", out)
+
+    def test_directory_scan_falls_back_to_repo_root_readme_for_nested_cli(
+        self,
+    ) -> None:
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        root = Path(scratch.name)
+        nested = root / "src" / "pkg"
+        nested.mkdir(parents=True)
+        (nested / "cli.py").write_text(
+            textwrap.dedent(_PY), encoding="utf-8", newline="\n"
+        )
+        (root / "README.md").write_text(_README, encoding="utf-8", newline="\n")
+        code, out, _e = self._run(["--path", str(root)])
+        self.assertEqual(code, 0, out)
+        self.assertIn("FINAL RESULT: PASS", out)
+
+    def test_sibling_md_takes_precedence_over_readme_in_directory_scan(self) -> None:
+        root = self._tool_dir()
+        (root / "tool.md").write_text(
+            "| Option |\n| --- |\n| `--path P` |\n", encoding="utf-8", newline="\n"
+        )
+        code, out, _e = self._run(["--path", str(root)])
+        self.assertEqual(code, 1, out)
+        self.assertIn("--count", out)
+
+    def test_directory_scan_without_sibling_or_readme_still_gates_missing_doc(
+        self,
+    ) -> None:
+        root = self._tool_dir()
+        (root / "tool.md").unlink()
+        (root / "README.md").unlink()
+        code, out, _e = self._run(["--path", str(root)])
+        self.assertEqual(code, 1, out)
+        self.assertIn("companion", out.lower())
+
+    def test_resolve_doc_path_returns_sibling_when_outside_scan_root(self) -> None:
+        root = self._tool_dir()
+        other = tempfile.TemporaryDirectory()
+        self.addCleanup(other.cleanup)
+        (root / "tool.md").unlink()
+        resolved = mod._resolve_doc_path(
+            root / "tool.py", explicit_doc=None, scan_root=Path(other.name)
+        )
+        self.assertEqual(resolved, root / "tool.md")
+
 
 if __name__ == "__main__":
     unittest.main()

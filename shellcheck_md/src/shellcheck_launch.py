@@ -32,10 +32,10 @@ from shellcheck_invocation import CouldNotRun
 # thirty times that, while a pathological heredoc reaches it at around 130,000 lines.
 MEMORY_LIMIT_BYTES = 2 << 30
 
-# The platforms bounded_run can watch a tree's memory on. Elsewhere it refuses
-# memory_limit= outright, before spawning, so asking there would fail every run; Windows
-# keeps the wall-clock bound alone until a job-object memory cap exists.
-_WATCHED_PLATFORMS = frozenset({"darwin", "linux"})
+# The platforms bounded_run can bound a tree's memory on (macOS, Linux, and Windows job
+# objects). Elsewhere it refuses memory_limit= outright, before spawning, so asking there
+# would fail every run.
+_WATCHED_PLATFORMS = frozenset({"darwin", "linux", "win32"})
 
 
 def memory_limit_for(platform: str) -> int | None:

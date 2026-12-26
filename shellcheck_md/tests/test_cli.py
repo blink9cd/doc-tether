@@ -85,6 +85,45 @@ class MainTests(unittest.TestCase):
         self.assertEqual(code, 2)
         self.assertIn("could not run shellcheck", err.getvalue())
 
+    def test_main_nonexistent_or_file_root_is_exit_2(self) -> None:
+        """M41a: --root must name an existing directory."""
+        with tempfile.TemporaryDirectory() as directory:
+            missing = Path(directory) / "missing"
+            md = Path(directory) / "x.md"
+            md.write_text("# x\n", encoding="utf-8", newline="\n")
+            for target in (missing, md):
+                with self.subTest(target=target.name):
+                    with (
+                        mock.patch("sys.stdout", io.StringIO()),
+                        mock.patch("sys.stderr", io.StringIO()) as err,
+                    ):
+                        code = sut.main(["--root", str(target)])
+                    self.assertEqual(code, 2)
+                    self.assertIn("ERROR:", err.getvalue())
+
+    def test_invalid_timeout_seconds_is_exit_2(self) -> None:
+        """L24: --timeout-seconds must be a finite positive float."""
+        with tempfile.TemporaryDirectory() as directory:
+            for bad in ("0", "-1", "nan", "inf", "not-a-float"):
+                with self.subTest(timeout=bad):
+                    with mock.patch("sys.stderr", io.StringIO()):
+                        with self.assertRaises(SystemExit) as ctx:
+                            sut.main(["--root", directory, "--timeout-seconds", bad])
+                    self.assertEqual(ctx.exception.code, 2)
+
+    def test_invalid_glob_pattern_is_exit_2(self) -> None:
+        """L24: --glob must reject absolute paths and '..' traversal."""
+        with tempfile.TemporaryDirectory() as directory:
+            for bad in ("/etc/*.md", "../*.md", "sub/../../x.md"):
+                with self.subTest(glob=bad):
+                    with (
+                        mock.patch("sys.stdout", io.StringIO()),
+                        mock.patch("sys.stderr", io.StringIO()) as err,
+                    ):
+                        code = sut.main(["--root", directory, "--glob", bad])
+                    self.assertEqual(code, 2)
+                    self.assertIn("ERROR:", err.getvalue())
+
 
 class FormatterWiringTest(unittest.TestCase):
     """Assert the parser is wired to the shared formatter, not that it re-implements it.
@@ -181,7 +220,10 @@ class DefaultShellcheckTests(unittest.TestCase):
 
     def test_without_one_the_name_on_path_is_used(self) -> None:
         with tempfile.TemporaryDirectory() as scripts:
-            self.assertEqual(self._seen_executable(scripts, []), "shellcheck")
+            self.assertEqual(
+                self._seen_executable(scripts, []),
+                sut.resolve_shellcheck("shellcheck"),
+            )
 
     def test_an_explicit_option_wins(self) -> None:
         with tempfile.TemporaryDirectory() as scripts:
@@ -207,3 +249,93 @@ class DefaultShellcheckTests(unittest.TestCase):
         self.assertEqual(
             sut.resolve_default_shellcheck(None, windows=False), "shellcheck"
         )
+
+
+class InitScaffoldTests(unittest.TestCase):
+    """``--init`` prints starter pre-commit and pyproject config snippets and exits 0."""
+
+    def test_init_prints_pre_commit_and_pyproject_snippets(self) -> None:
+        out = io.StringIO()
+        err = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = sut.main(["--init"])
+        self.assertEqual(code, 0)
+        self.assertEqual(err.getvalue(), "")
+        rendered = out.getvalue()
+        self.assertIn(".pre-commit-config.yaml", rendered)
+        self.assertIn("id: shellcheck-md", rendered)
+        self.assertIn("id: cli-doc-consistency", rendered)
+        self.assertIn("[tool.shellcheck_md]", rendered)
+        self.assertIn("exclude =", rendered)
+
+    def test_init_rejects_root_or_files(self) -> None:
+        for argv in (["--init", "--root", "."], ["--init", "--files", "README.md"]):
+            with self.subTest(argv=argv):
+                err = io.StringIO()
+                with (
+                    contextlib.redirect_stderr(err),
+                    self.assertRaises(SystemExit) as ctx,
+                ):
+                    sut.main(argv)
+                self.assertEqual(ctx.exception.code, 2)
+                self.assertIn("--init", err.getvalue())
+
+
+class ResolveErrorHandlingTests(unittest.TestCase):
+    """OS or symlink-loop errors from Path.resolve() exit 2 without a traceback."""
+
+    def test_exclude_resolve_loop_exits_2_cleanly(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            md = Path(directory) / "x.md"
+            md.write_text("# ok\n", encoding="utf-8", newline="\n")
+            real_resolve = Path.resolve
+
+            def fail_on_loop(self_path: Path, *args: object, **kwargs: object) -> Path:
+                if self_path.name == "loop":
+                    raise RuntimeError("Symlink loop from loop")
+                return real_resolve(self_path)
+
+            err = io.StringIO()
+            with (
+                mock.patch.object(Path, "resolve", fail_on_loop),
+                mock.patch("sys.stdout", io.StringIO()),
+                mock.patch("sys.stderr", err),
+            ):
+                code = sut.main(
+                    ["--root", directory, "--exclude", str(Path(directory) / "loop")]
+                )
+        self.assertEqual(code, 2)
+        self.assertIn("ERROR:", err.getvalue())
+
+    def test_files_resolve_oserror_exits_2_cleanly(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            md = Path(directory) / "x.md"
+            md.write_text("# ok\n", encoding="utf-8", newline="\n")
+            err = io.StringIO()
+            with (
+                mock.patch.object(Path, "resolve", side_effect=OSError("loop")),
+                mock.patch("sys.stdout", io.StringIO()),
+                mock.patch("sys.stderr", err),
+            ):
+                code = sut.main(["--files", str(md)])
+        self.assertEqual(code, 2)
+        self.assertIn("ERROR:", err.getvalue())
+
+    def test_root_with_nul_byte_exits_2_cleanly(self) -> None:
+        err = io.StringIO()
+        with (
+            mock.patch("sys.stdout", io.StringIO()),
+            mock.patch("sys.stderr", err),
+        ):
+            code = sut.main(["--root", "bad\x00root"])
+        self.assertEqual(code, 2)
+        self.assertIn("ERROR:", err.getvalue())
+
+    def test_selection_helpers_convert_resolve_errors_to_config_error(self) -> None:
+        with mock.patch.object(Path, "resolve", side_effect=RuntimeError("loop")):
+            with self.assertRaises(sut.ConfigError):
+                sut.should_exclude(Path("a.md"), [Path("b.md")])
+            with self.assertRaises(sut.ConfigError):
+                sut.discover_markdown_files(Path("."), "**/*.md", [])
+            with self.assertRaises(sut.ConfigError):
+                sut.select_named_files([Path("a.md")], [])

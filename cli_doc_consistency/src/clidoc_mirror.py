@@ -302,7 +302,7 @@ def check_md_mirror(
                 help_text = render_help(py_path, python)
                 rendered: dict[str, str] = {}
                 if isinstance(help_text, str):
-                    rendered = parse_help_defaults(help_text)
+                    rendered = parse_help_defaults(help_text, titles)
                 else:
                     findings.append(_render_failed_finding(md_path, help_text))
                 findings.extend(_default_findings(options, surfaces, rendered, md_path))

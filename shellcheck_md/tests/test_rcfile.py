@@ -73,11 +73,20 @@ class NearestRcfileTests(_TreeCase):
         (self.root / ".shellcheckrc").mkdir()
         self.assertIsNone(sut.nearest_rcfile(self.root, stop=self.root))
 
+    def test_walk_stops_at_enclosing_repo_root(self) -> None:
+        """M40b: nearest_rcfile must not climb past an enclosing .git repo root."""
+        self._write(".shellcheckrc", "disable=SC2034\n")
+        repo = self.root / "repo"
+        (repo / ".git").mkdir(parents=True)
+        sub = repo / "docs"
+        sub.mkdir()
+        self.assertIsNone(sut.nearest_rcfile(sub))
+
 
 class BuildArgsTests(unittest.TestCase):
     def test_the_argv_carries_no_rcfile_flag(self) -> None:
         args = sut.build_shellcheck_args("sc", [Path("a.sh")])
-        self.assertEqual(args, ["sc", sut.GCC_FORMAT_FLAG, "a.sh"])
+        self.assertEqual(args, ["sc", sut.GCC_FORMAT_FLAG, "--", "a.sh"])
 
 
 class RcfileReachesTheScriptsTests(_TreeCase):
@@ -189,6 +198,19 @@ class SymlinkedRcfileTests(_TreeCase):
             self.assertRaises(sut.ScratchWriteError),
         ):
             sut.lint_markdown([self.md])
+
+    def test_oversized_rc_file_is_refused(self) -> None:
+        """M40a: staging .shellcheckrc enforces a size cap via read_bytes_nofollow."""
+        big = self._write("big/.shellcheckrc", "x" * 70_000)
+        md = self._write("big/doc.md", _BLOCK)
+        self.assertTrue(big.is_file())
+        with (
+            mock.patch.object(
+                sut, "nearest_rcfile", functools.partial(_REAL_NEAREST, stop=self.root)
+            ),
+            self.assertRaises(sut.ScratchWriteError),
+        ):
+            sut.lint_markdown([md])
 
     @unittest.skipIf(os.name == "nt", "Windows refuses a control character in a name")
     def test_a_hostile_link_path_is_spelled_out(self) -> None:

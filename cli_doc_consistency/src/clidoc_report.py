@@ -14,8 +14,8 @@ renaming the tool cannot leave the banner lying.
 Entry point assumptions
 -----------------------
 Returns text; it does not print. Callers own the streams, which is what keeps the report
-testable without capturing process output. No filesystem reads, no subprocesses. The one
-sibling library it needs is bootstrapped here rather than inherited from the parent's
+testable without capturing process output. No filesystem reads, no subprocesses. The two
+sibling libraries it needs are bootstrapped here rather than inherited from the parent's
 ``sys.path`` inserts, so importing this module on its own needs no import order.
 """
 

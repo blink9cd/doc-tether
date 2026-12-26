@@ -22,6 +22,7 @@ hardcoded 600 and was green on Windows while asserting nothing on Linux or macOS
 from __future__ import annotations
 
 import io
+import os
 import sys
 import tempfile
 import unittest
@@ -298,6 +299,185 @@ class CouldNotRunDiagnosticTests(unittest.TestCase):
         _absent_code, absent = self._main_stderr(FileNotFoundError("shellcheck"))
         _overflow_code, overflow = self._main_stderr(self._overflow_error())
         self.assertNotEqual(absent, overflow)
+
+
+class ShellcheckArgvHardeningTests(unittest.TestCase):
+    """Leading-dash flag injection and Windows cmd.exe shim metacharacters are blocked."""
+
+    def test_build_shellcheck_args_inserts_double_dash_before_script_paths(
+        self,
+    ) -> None:
+        args = sut.build_shellcheck_args("sc", [Path("-evil.sh"), Path("ok.sh")])
+        self.assertEqual(args, ["sc", sut.GCC_FORMAT_FLAG, "--", "-evil.sh", "ok.sh"])
+
+    def test_cmd_shim_guard_blocks_metachars_with_ads_trailing_dots_and_comspec(
+        self,
+    ) -> None:
+        metachar_paths = [Path("a&calc.sh")]
+        cmd_variants = (
+            "shellcheck.cmd",
+            r"C:\tools\sc.BAT",
+            r"C:\tools\sc.cmd. ",
+            r"C:\tools\sc.cmd:$DATA",
+            r"C:\tools\sc.bat .:$DATA",
+            r"C:sc.cmd:stream",
+            "cmd",
+            r"C:\Windows\System32\cmd.exe",
+            r"C:\Windows\System32\cmd.exe. ",
+            r"C:\Windows\System32\cmd.exe:$DATA",
+            r"C:\custom\mysh.exe",
+            r"C:\custom\mysh.exe:$DATA",
+            r"\\?\C:\custom\mysh.exe",
+            "mysh.exe",
+        )
+        for exe in cmd_variants:
+            with self.subTest(exe=exe):
+                with self.assertRaises(sut.CouldNotRun):
+                    sut.shellcheck_invocation.reject_cmd_shim_metachars(
+                        exe, metachar_paths, comspec=r"C:\custom\mysh.exe"
+                    )
+
+    def test_cmd_shim_guard_blocks_metachars_in_executable_name(self) -> None:
+        with self.assertRaises(sut.CouldNotRun):
+            sut.shellcheck_invocation.reject_cmd_shim_metachars(
+                r"C:\dir&evil\sc.cmd", [Path("safe.sh")], comspec=""
+            )
+
+    def test_cmd_shim_guard_allows_safe_paths_and_non_cmd_executables(self) -> None:
+        # Clean paths under a .cmd shim and non-cmd executables with & in path pass.
+        sut.shellcheck_invocation.reject_cmd_shim_metachars(
+            "sc.cmd", [Path("safe.sh")], comspec=""
+        )
+        sut.shellcheck_invocation.reject_cmd_shim_metachars(
+            "shellcheck", [Path("a&b.sh")], comspec=r"C:\Windows\System32\cmd.exe"
+        )
+        sut.shellcheck_invocation.reject_cmd_shim_metachars(
+            "", [Path("a&b.sh")], comspec=""
+        )
+        sut.shellcheck_invocation.reject_cmd_shim_metachars(
+            r"C:\tools\shellcheck.exe", [Path("a&b.sh")], comspec=""
+        )
+
+    def test_windows_path_normalization_handles_segment_ads_and_dot_segments(
+        self,
+    ) -> None:
+        norm = sut.shellcheck_invocation._normalized_windows_path
+        self.assertEqual(norm(r"C:\a:stream\mysh.exe"), "c:/a/mysh.exe")
+        self.assertEqual(norm(r"C:\:stream\custom\mysh.exe"), "c:/custom/mysh.exe")
+        self.assertEqual(norm(r"C:\other\..\custom\mysh.exe"), "c:/custom/mysh.exe")
+        self.assertEqual(norm(r"C:\.\custom\mysh.exe"), "c:/custom/mysh.exe")
+        self.assertTrue(
+            sut.shellcheck_invocation.is_cmd_invoked_executable(
+                r"C:\a:stream\mysh.exe", comspec=r"C:\a\mysh.exe"
+            )
+        )
+        self.assertFalse(
+            sut.shellcheck_invocation.is_cmd_invoked_executable(
+                r"C:\a:stream\mysh.exe", comspec=r"C:\stream\mysh.exe"
+            )
+        )
+        with self.assertRaises(sut.CouldNotRun):
+            sut.shellcheck_invocation.reject_cmd_shim_metachars(
+                r"C:\other\..\custom\mysh.exe",
+                [Path("a&calc.sh")],
+                comspec=r"C:\custom\mysh.exe",
+            )
+
+    def test_bare_shellcheck_resolving_to_cmd_shim_on_windows_blocks_metachars(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            bin_dir = root / "bin"
+            bin_dir.mkdir()
+            (bin_dir / "shellcheck.cmd").write_text("", encoding="utf-8", newline="\n")
+            md = root / "x.md"
+            md.write_text("```bash\necho hi\n```\n", encoding="utf-8", newline="\n")
+            scratch = root / "dir&evil"
+            scratch.mkdir()
+
+            class _FakeScratch:
+                def __enter__(self) -> str:
+                    return str(scratch)
+
+                def __exit__(self, *_exc: object) -> None:
+                    return None
+
+            with (
+                mock.patch.object(sys, "platform", "win32"),
+                mock.patch.dict(
+                    os.environ,
+                    {
+                        "PATH": os.pathsep.join(["", ".", str(bin_dir)]),
+                        "PATHEXT": os.pathsep.join([".EXE", ".CMD"]),
+                    },
+                ),
+                mock.patch.object(
+                    sut.shellcheck_scratch,
+                    "scratch_directory",
+                    return_value=_FakeScratch(),
+                ),
+                mock.patch.object(
+                    sut, "_run_shellcheck", return_value=(0, "")
+                ) as fake_run,
+            ):
+                with self.assertRaises(sut.CouldNotRun):
+                    sut.lint_markdown([md], shellcheck="shellcheck")
+                fake_run.assert_not_called()
+
+    def test_resolve_shellcheck_handles_explicit_posix_and_win32_without_cwd(
+        self,
+    ) -> None:
+        self.assertEqual(
+            sut.resolve_shellcheck("/usr/bin/shellcheck", platform="linux"),
+            "/usr/bin/shellcheck",
+        )
+        with mock.patch.object(os, "altsep", "\\"):
+            self.assertEqual(
+                sut.resolve_shellcheck(r"dir\shellcheck.exe", platform="win32"),
+                r"dir\shellcheck.exe",
+            )
+        with mock.patch("shutil.which", return_value="/usr/bin/shellcheck"):
+            self.assertEqual(
+                sut.resolve_shellcheck("shellcheck", platform="linux"),
+                "/usr/bin/shellcheck",
+            )
+        with mock.patch("shutil.which", return_value=None):
+            self.assertEqual(
+                sut.resolve_shellcheck("shellcheck", platform="linux"),
+                "shellcheck",
+            )
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cwd_dir = root / "cwd"
+            bin_dir = root / "bin"
+            cwd_dir.mkdir()
+            bin_dir.mkdir()
+            (cwd_dir / "shellcheck.CMD").write_text("", encoding="utf-8", newline="\n")
+            real_shim = bin_dir / "shellcheck.CMD"
+            real_shim.write_text("", encoding="utf-8", newline="\n")
+            path_env = os.pathsep.join(["", ".", str(bin_dir)])
+            pathext = os.pathsep.join([".EXE", "", ".CMD"])
+            prev_cwd = os.getcwd()
+            os.chdir(cwd_dir)
+            try:
+                with mock.patch.dict(
+                    os.environ, {"PATH": path_env, "PATHEXT": pathext}
+                ):
+                    self.assertEqual(
+                        sut.resolve_shellcheck("shellcheck", platform="win32"),
+                        str(real_shim),
+                    )
+                    self.assertEqual(
+                        sut.resolve_shellcheck("shellcheck.CMD", platform="win32"),
+                        str(real_shim),
+                    )
+                    self.assertEqual(
+                        sut.resolve_shellcheck("missing_sc", platform="win32"),
+                        "missing_sc",
+                    )
+            finally:
+                os.chdir(prev_cwd)
 
 
 if __name__ == "__main__":

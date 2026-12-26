@@ -72,6 +72,20 @@ class DiscoverMarkdownFilesTests(unittest.TestCase):
             found = sut.discover_markdown_files(root, "**/*.md", [])
             self.assertEqual([p.name for p in found], ["keep.md"])
 
+    @unittest.skipIf(sys.platform == "win32", "POSIX symlinks")
+    def test_skips_symlinked_markdown_escaping_root(self) -> None:
+        """M40c: symlinked Markdown files escaping --root must not be discovered."""
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory)
+            root = base / "proj"
+            root.mkdir()
+            outside = base / "secret.md"
+            outside.write_text("# secret\n", encoding="utf-8", newline="\n")
+            (root / "real.md").write_text("# real\n", encoding="utf-8", newline="\n")
+            (root / "escape.md").symlink_to(outside)
+            found = sut.discover_markdown_files(root, "**/*.md", [])
+            self.assertEqual([p.name for p in found], ["real.md"])
+
 
 def _finding_per_script(
     _exe: str, paths: Sequence[Path], _timeout: float
@@ -132,8 +146,42 @@ class TestConfigExcludes(unittest.TestCase):
             (base / "pyproject.toml").write_text(
                 "[tool.shellcheck_md\n", encoding="utf-8", newline=""
             )
+            with self.assertRaises(sut.ConfigError) as ctx:
+                sut.read_config_excludes(base, stop=base)
+            # M40b: error message must not disclose the absolute directory path.
+            self.assertNotIn(str(base.resolve()), str(ctx.exception))
+
+    def test_deeply_nested_toml_raises_config_error(self) -> None:
+        """M40b: RecursionError during TOML parsing must become ConfigError."""
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            (base / "pyproject.toml").write_text(
+                "a = " + ("[" * 2000) + ("]" * 2000) + "\n",
+                encoding="utf-8",
+                newline="\n",
+            )
             with self.assertRaises(sut.ConfigError):
                 sut.read_config_excludes(base, stop=base)
+
+    def test_unresolvable_path_and_sticky_world_writable_boundary(self) -> None:
+        """M40b: NUL/unresolvable paths raise ConfigError; walk stops before sticky dirs."""
+        with self.assertRaises(sut.ConfigError):
+            sut.read_config_excludes(Path("bad\x00dir"))
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp).resolve()
+            (base / "pyproject.toml").write_text(
+                '[tool.shellcheck_md]\nexclude = ["vendor"]\n',
+                encoding="utf-8",
+                newline="\n",
+            )
+            sub = base / "sub"
+            sub.mkdir()
+            with mock.patch.object(
+                sut.markdown_selection,
+                "_is_sticky_world_writable",
+                side_effect=lambda d: d == base,
+            ):
+                self.assertEqual(sut.read_config_excludes(sub), ())
 
     def test_non_list_exclude_raises(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -260,14 +308,37 @@ class TestConfigExcludes(unittest.TestCase):
             with self.assertRaises(sut.ConfigError):
                 sut.read_config_excludes(base, stop=base)
 
-    def test_non_table_tool(self) -> None:
-        # Exercises the ``tool is not dict`` branch of read_config_excludes.
+    def test_non_table_tool_raises_config_error(self) -> None:
+        # Malformed non-table [tool] fails closed with ConfigError.
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
             (base / "pyproject.toml").write_text(
                 "tool = 3\n", encoding="utf-8", newline=""
             )
-            self.assertEqual(sut.read_config_excludes(base, stop=base), ())
+            with self.assertRaises(sut.ConfigError):
+                sut.read_config_excludes(base, stop=base)
+
+    def test_reads_each_pyproject_once_without_double_read(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            (base / "pyproject.toml").write_text(
+                "[tool.shellcheck_md]\n", encoding="utf-8", newline=""
+            )
+            calls = 0
+            real_read = sut.markdown_selection.pyproject_config.default_read_text
+
+            def counting_read(path: Path) -> str:
+                nonlocal calls
+                calls += 1
+                return real_read(path)
+
+            with mock.patch.object(
+                sut.markdown_selection.pyproject_config,
+                "default_read_text",
+                side_effect=counting_read,
+            ):
+                self.assertEqual(sut.read_config_excludes(base, stop=base), ())
+            self.assertEqual(calls, 1)
 
     def test_stop_not_ancestor_does_not_truncate(self) -> None:
         # stop is not in chain -> ceiling branch False arm; walk is untruncated.
@@ -282,6 +353,21 @@ class TestConfigExcludes(unittest.TestCase):
             other.mkdir()
             result = sut.read_config_excludes(base, stop=other)
             self.assertEqual(result, ((base / "vendor").resolve(),))
+
+    def test_explicit_stop_across_git_root_validates_outer_pyproject(self) -> None:
+        # Regression: read_path_lists_if_present must receive the same stop= bound as
+        # chain(); otherwise a malformed outer pyproject above .git is silently skipped.
+        with tempfile.TemporaryDirectory() as tmp:
+            outer = Path(tmp).resolve()
+            (outer / "pyproject.toml").write_text(
+                "[tool.shellcheck_md\n", encoding="utf-8", newline="\n"
+            )
+            repo = outer / "repo"
+            sub = repo / "sub"
+            sub.mkdir(parents=True)
+            (repo / ".git").mkdir()
+            with self.assertRaises(sut.ConfigError):
+                sut.read_config_excludes(sub, stop=outer)
 
 
 class VenvPruneTest(unittest.TestCase):

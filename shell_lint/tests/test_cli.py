@@ -90,6 +90,29 @@ class TestMain(unittest.TestCase):
             self._run([])
         self.assertEqual(ctx.exception.code, 2)
 
+    def test_nul_byte_in_path_or_exclude_is_exit_2(self) -> None:
+        """L22: NUL bytes or symlink loops in --path or --exclude must exit 2."""
+        code, _out, err = self._run(["--path", "bad\x00.sh"])
+        self.assertEqual(code, 2)
+        self.assertIn("ERROR:", err)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = self._make_script(tmp)
+            code2, _out2, err2 = self._run(
+                ["--path", str(path), "--exclude", "bad\x00dir"]
+            )
+            self.assertEqual(code2, 2)
+            self.assertIn("ERROR:", err2)
+            with mock.patch.object(Path, "exists", side_effect=OSError("loop")):
+                code3, _out3, err3 = self._run(["--path", str(path)])
+            self.assertEqual(code3, 2)
+            self.assertIn("ERROR:", err3)
+            with mock.patch.object(Path, "resolve", side_effect=RuntimeError("loop")):
+                code4, _out4, err4 = self._run(
+                    ["--path", str(path), "--exclude", str(path)]
+                )
+            self.assertEqual(code4, 2)
+            self.assertIn("ERROR:", err4)
+
     def test_directory_with_exclude(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -265,3 +288,59 @@ class NothingExaminedWiringTest(unittest.TestCase):
     def test_report_is_silent_when_nothing_was_hidden(self) -> None:
         text = shell_lint.format_findings([], 0, as_json=False, hidden=0)
         self.assertNotIn("NOTHING EXAMINED", text)
+
+
+class UntrustedTextEscapingTests(unittest.TestCase):
+    """Untrusted paths and shellcheck messages are escaped before reaching a terminal."""
+
+    _HOSTILE = "\x1b[31m\u202e"
+    _SPELLED = "\\x1b[31m\\u202e"
+
+    def test_format_findings_escapes_control_and_bidi_chars_in_text_mode(self) -> None:
+        finding = shell_lint.Finding(
+            path=f"dir/{self._HOSTILE}.sh",
+            line=3,
+            column=2,
+            severity="warning",
+            code="SC2086",
+            message=f"Quote{self._HOSTILE} it\u2028now.",
+        )
+        text = shell_lint.format_findings([finding], 1, as_json=False)
+        self.assertNotIn("\x1b", text)
+        self.assertNotIn("\u202e", text)
+        self.assertNotIn("\u2028", text)
+        self.assertIn(
+            f"dir/{self._SPELLED}.sh:3:2: warning: Quote{self._SPELLED} it\\u2028now. [SC2086]",
+            text,
+        )
+        parsed = json.loads(shell_lint.format_findings([finding], 1, as_json=True))
+        self.assertEqual(parsed[0]["path"], finding.path)
+        self.assertEqual(parsed[0]["message"], finding.message)
+
+    def test_main_escapes_control_chars_in_error_output(self) -> None:
+        with TemporaryDirectory() as tmp:
+            script = Path(tmp) / "ok.sh"
+            script.write_text("#!/bin/bash\necho ok\n", encoding="utf-8", newline="\n")
+            with mock.patch.object(
+                shell_lint,
+                "lint_paths",
+                side_effect=shell_lint.CouldNotRun(
+                    f"boom{self._HOSTILE}\nsecond\u2028line"
+                ),
+            ):
+                code, _out, err = _run_main([script])
+        self.assertEqual(code, 2)
+        self.assertNotIn("\x1b", err)
+        self.assertNotIn("\u202e", err)
+        self.assertNotIn("\u2028", err)
+        self.assertIn(f"boom{self._SPELLED}", err)
+        self.assertIn("second\\u2028line", err)
+
+    def test_main_escapes_control_chars_in_nonexistent_path_error(self) -> None:
+        with TemporaryDirectory() as tmp:
+            missing = Path(tmp) / f"missing_{self._HOSTILE}.sh"
+            code, _out, err = _run_main([missing])
+        self.assertEqual(code, 2)
+        self.assertNotIn("\x1b", err)
+        self.assertNotIn("\u202e", err)
+        self.assertIn(f"missing_{self._SPELLED}.sh", err)

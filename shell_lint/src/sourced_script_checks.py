@@ -91,8 +91,10 @@ _SET_OPTIONS_RE = re.compile(_COMMAND_START + r"(?P<kw>set)\s+-(?!-)")
 
 
 # A heredoc opener. The digit-rejecting delimiter class keeps `$((1<<2))` from
-# reading as one.
-_HEREDOC_RE = re.compile(r"<<-?\s*(?P<quote>['\"]?)(?P<delim>[A-Za-z_]\w*)(?P=quote)")
+# reading as one, and the `<` lookarounds keep bash here-strings (`<<<`) out.
+_HEREDOC_RE = re.compile(
+    r"(?<!<)<<(?!<)-?\s*(?P<quote>['\"]?)(?P<delim>[A-Za-z_]\w*)(?P=quote)"
+)
 
 
 # Executed-vs-sourced guard idioms. BASH_SOURCE must be COMPARED against $0: the bare
@@ -174,14 +176,13 @@ def iter_code_lines(text: str) -> Iterator[tuple[int, str]]:
         yield number, code
 
 
-def _paren_depth(text: str) -> int:
-    """Net unclosed ``(`` in *text*, floored at 0.
+def _advance_paren_depth(text: str, start: int, end: int, depth: int) -> int:
+    """Update net unclosed ``(`` count across ``text[start:end]``, floored at 0.
 
     Floored because a ``case`` arm's ``)`` has no opening ``(``; letting the count
     go negative would cancel a later real ``(`` and silently hide a finding.
     """
-    depth = 0
-    for char in text:
+    for char in text[start:end]:
         if char == "(":
             depth += 1
         elif char == ")":
@@ -204,9 +205,13 @@ def _find_command_uses(
     """
     findings: list[Finding] = []
     for number, text in lines:
+        depth = 0
+        cursor = 0
         for match in pattern.finditer(text):
             start = match.start("kw")
-            if _paren_depth(text[:start]) > 0:
+            depth = _advance_paren_depth(text, cursor, start, depth)
+            cursor = start
+            if depth > 0:
                 continue
             findings.append(
                 Finding(str(path), number, start + 1, SOURCED_SEVERITY, code, message)

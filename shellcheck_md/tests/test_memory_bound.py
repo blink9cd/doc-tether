@@ -50,16 +50,16 @@ def _blind(argv: Sequence[str], **_kwargs: Any) -> subprocess.CompletedProcess[s
 
 class MemoryLimitForTests(unittest.TestCase):
     def test_a_watched_platform_gets_the_bound(self) -> None:
-        for platform in ("darwin", "linux"):
+        for platform in ("darwin", "linux", "win32"):
             with self.subTest(platform=platform):
                 self.assertEqual(
                     shellcheck_launch.memory_limit_for(platform),
                     shellcheck_launch.MEMORY_LIMIT_BYTES,
                 )
 
-    def test_windows_gets_none_rather_than_a_refused_bound(self) -> None:
-        """bounded_run refuses memory_limit= on Windows, so asking would break every run."""
-        self.assertIsNone(shellcheck_launch.memory_limit_for("win32"))
+    def test_an_unwatched_platform_gets_none_rather_than_a_refused_bound(self) -> None:
+        """bounded_run refuses memory_limit= on unsupported platforms, so asking would break every run."""
+        self.assertIsNone(shellcheck_launch.memory_limit_for("sunos5"))
 
     def test_the_bound_leaves_headroom_over_a_whole_tree_run(self) -> None:
         """A whole tree's fences measured about 65 MB; the bound must be far above that."""
@@ -80,12 +80,12 @@ class RunShellcheckTests(unittest.TestCase):
             memory_limit=shellcheck_launch.MEMORY_LIMIT_BYTES,
         )
 
-    def test_windows_runs_with_the_timeout_alone(self) -> None:
+    def test_an_unwatched_platform_runs_with_the_timeout_alone(self) -> None:
         done = subprocess.CompletedProcess(["sc"], 0, "", "")
         with mock.patch.object(
             shellcheck_launch.bounded_run, "run_bounded", return_value=done
         ) as run:
-            shellcheck_launch.run_shellcheck(["sc"], 3.0, "win32")
+            shellcheck_launch.run_shellcheck(["sc"], 3.0, "sunos5")
         run.assert_called_once_with(["sc"], timeout=3.0, memory_limit=None)
 
     def test_a_breach_is_could_not_run_naming_the_bound(self) -> None:
@@ -124,7 +124,8 @@ class CliBreachTests(unittest.TestCase):
 
 
 @unittest.skipUnless(
-    shutil.which("shellcheck") and sys.platform in ("darwin", "linux"), _SKIP_LIVE
+    shutil.which("shellcheck") and sys.platform in ("darwin", "linux", "win32"),
+    _SKIP_LIVE,
 )
 class LiveBreachTests(unittest.TestCase):
     def test_a_real_shellcheck_over_a_tiny_bound_is_killed_and_reported(self) -> None:

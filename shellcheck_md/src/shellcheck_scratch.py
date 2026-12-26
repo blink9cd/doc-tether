@@ -27,16 +27,20 @@ directory it is handed or creates; starts no process and writes no stream.
 
 from __future__ import annotations
 
-import shutil
 import tempfile
 from collections.abc import Callable, Sequence
 from pathlib import Path
 
+import atomic_write
 from fence_findings import ShellBlock, _norm, block_to_script, script_name
 
 # The name each group's rc copy takes: the one ShellCheck tries first in a directory, so
 # the copy wins whichever of the two names the project's own file used.
 RC_COPY_NAME = ".shellcheckrc"
+
+# Cap on a staged .shellcheckrc file (64 KiB) so a huge rc file cannot fill scratch.
+MAX_RCFILE_BYTES = 64 * 1024
+_RC_COPY_MODE = 0o600
 
 
 class ScratchWriteError(Exception):
@@ -66,15 +70,27 @@ def _group_directory(directory: Path, serial: int, rcfile: Path | None) -> Path:
             f"could not write the extracted scripts' folder {folder}: {exc}"
         ) from exc
     if rcfile is not None:
-        # Copying follows a symlink, so a link would read whatever file it names
-        # (outside the project, possibly) into the temporary directory. Refused, not
-        # skipped: skipping would silently drop the project's directives.
-        if rcfile.is_symlink():
-            raise ScratchWriteError(
-                f"refusing a symlinked ShellCheck rc file: {rcfile}"
-            )
+        # Read without following symlinks and enforce a size cap so a symlink or swap
+        # race cannot copy an arbitrary file into scratch.
         try:
-            shutil.copyfile(rcfile, folder / RC_COPY_NAME)
+            data = atomic_write.read_bytes_nofollow(
+                rcfile, max_bytes=MAX_RCFILE_BYTES
+            ).data
+        except atomic_write.ReadRefused as exc:
+            if rcfile.is_symlink():
+                raise ScratchWriteError(
+                    f"refusing a symlinked ShellCheck rc file: {rcfile}"
+                ) from exc
+            raise ScratchWriteError(
+                f"refusing ShellCheck rc file {rcfile}: {exc}"
+            ) from exc
+        except OSError as exc:
+            raise ScratchWriteError(
+                f"could not copy the ShellCheck rc file {rcfile} into the temporary "
+                f"directory: {exc}"
+            ) from exc
+        try:
+            atomic_write.replace_bytes(folder / RC_COPY_NAME, data, mode=_RC_COPY_MODE)
         except OSError as exc:
             raise ScratchWriteError(
                 f"could not copy the ShellCheck rc file {rcfile} into the temporary "

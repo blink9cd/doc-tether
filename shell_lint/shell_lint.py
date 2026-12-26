@@ -126,9 +126,12 @@ WINERROR_COMMAND_LINE_TOO_LONG = shellcheck_argv.WINERROR_COMMAND_LINE_TOO_LONG
 CouldNotRun = shellcheck_argv.CouldNotRun
 build_shellcheck_args = shellcheck_argv.build_shellcheck_args
 chunk_shell_paths = shellcheck_argv.chunk_shell_paths
+combine_output = shellcheck_argv.combine_output
 could_not_run_message = shellcheck_argv.could_not_run_message
 judge_batch = shellcheck_argv.judge_batch
 memory_limit_for = shellcheck_argv.memory_limit_for
+reject_cmd_shim_metachars = shellcheck_argv.reject_cmd_shim_metachars
+resolve_shellcheck = shellcheck_argv.resolve_shellcheck
 
 LOGGER = logging.getLogger(__name__)
 
@@ -195,7 +198,7 @@ def _run_shellcheck(  # pragma: no cover - real subprocess seam, faked in tests
     """Run shellcheck in gcc format over *paths*; return (returncode, combined output).
 
     *paths* is ONE batch (see :func:`chunk_shell_paths`), and *timeout* bounds this
-    invocation alone. Also enforces a memory limit on macOS and Linux. Raises
+    invocation alone. Also enforces a memory limit on macOS, Linux, and Windows. Raises
     FileNotFoundError when the executable cannot be found (or WinError 206 on Windows),
     ``subprocess.TimeoutExpired``, ``bounded_run.MemoryLimitExceeded``, or
     ``bounded_run.MemoryWatchFailed``. The caller maps all of them to exit 2.
@@ -205,7 +208,7 @@ def _run_shellcheck(  # pragma: no cover - real subprocess seam, faked in tests
         timeout=timeout,
         memory_limit=memory_limit_for(sys.platform),
     )
-    return completed.returncode, completed.stdout + completed.stderr
+    return completed.returncode, combine_output(completed.stdout, completed.stderr)
 
 
 def format_findings(
@@ -232,7 +235,9 @@ def format_findings(
             indent=JSON_INDENT,
         )
     lines = [
-        f"{f.path}:{f.line}:{f.column}: {f.severity}: {f.message} [{f.code}]"
+        stdio_utf8.spell_unsafe(
+            f"{f.path}:{f.line}:{f.column}: {f.severity}: {f.message} [{f.code}]"
+        )
         for f in findings
     ]
     if caveat := nothing_examined.note(hidden, noun="file", table="shell_lint"):
@@ -263,6 +268,12 @@ def lint_paths(
     """
     if not paths:
         return []
+    if os.environ.get("SHELLCHECK_OPTS"):
+        raise CouldNotRun(
+            "SHELLCHECK_OPTS is set in the environment; unset it so shellcheck "
+            "options and rule suppressions cannot be overridden silently"
+        )
+    reject_cmd_shim_metachars(shellcheck, paths)
     findings: list[Finding] = []
     for batch in chunk_shell_paths(
         paths, shellcheck=shellcheck, limit=argv_budget.argv_limit_for(shellcheck)
@@ -284,20 +295,16 @@ def lint_paths(
 def read_text_capped(path: Path) -> str | None:
     """Return up to ``SOURCED_SCAN_BYTES`` decoded bytes of *path*, else None.
 
-    None on an OS error (logged) or on non-UTF-8 content (a binary file -- expected,
-    so not logged), mirroring ``shell_discovery.read_first_line``, which the discovery
-    layer keeps for the same reason.
+    Refuses symlinks and non-regular files (such as FIFOs). Returns None on an OS
+    error (logged) or on non-UTF-8 content (a binary file -- expected, so not logged).
+    Uses an incremental UTF-8 decoder when the read hits the byte cap so a multibyte
+    character split at the boundary does not discard the whole file.
     """
-    try:
-        with path.open("rb") as handle:
-            chunk = handle.read(SOURCED_SCAN_BYTES)
-    except OSError as exc:
-        LOGGER.warning("skipping unreadable file %s: %s", path, exc)
+    result = shell_discovery.read_bytes_capped(path, SOURCED_SCAN_BYTES, LOGGER)
+    if result is None:
         return None
-    try:
-        return chunk.decode("utf-8")
-    except UnicodeDecodeError:
-        return None
+    chunk, truncated = result
+    return shell_discovery.decode_capped_utf8(chunk, truncated=truncated)
 
 
 def scan_sourced_scripts(paths: Sequence[Path]) -> list[Finding]:
@@ -330,32 +337,19 @@ def scan_bare_mktemp(paths: Sequence[Path]) -> list[Finding]:
     return findings
 
 
+def _print_error(message: str) -> None:
+    """Write *message* to stderr with each line's unsafe terminal characters escaped."""
+    lines = [stdio_utf8.spell_unsafe(line) for line in message.split("\n")]
+    print("\n".join(lines), file=sys.stderr)
+
+
 def build_parser() -> argparse.ArgumentParser:
     """Build the argument parser (named options only, defaults shown in --help)."""
-    parser = argparse.ArgumentParser(
+    parser = stdio_utf8.EscapingArgumentParser(
         prog=os.path.basename(sys.argv[0]),
         description="Lint standalone shell scripts with shellcheck.",
         formatter_class=help_formatter.ReqAwareDefaultsFormatter,
-        epilog=(
-            "Prerequisite: a shellcheck executable must be reachable -- on PATH "
-            "or passed via --shellcheck (a name or a full path); if it cannot be "
-            "run the tool exits 2 rather than reporting a false-clean. "
-            "A discovered set too wide for the OS command line is split across several "
-            "shellcheck invocations, and --timeout-seconds bounds EACH of them -- so a "
-            "split run may take a multiple of it. Exceeding the bound is the same "
-            "could-not-run (exit 2), never a clean result. "
-            "Beyond shellcheck, a file carrying a '# sourced-script' marker also gets "
-            "the sourced-script safety checks (SL001 exit / SL002 set -<options> / "
-            "SL003 no executed-vs-sourced guard), because such a script runs in the "
-            "operator's own interactive shell; an unmarked file is not examined by "
-            "them, so a marker-free tree self-skips clean. "
-            "Every script also gets SL004: a mktemp given no template, which macOS "
-            "places outside TMPDIR; '# shell_lint: ignore[SL004] <why>' on the same "
-            "line suppresses one, and a directive with no reason suppresses nothing. "
-            "Exit codes: 0 = clean; 1 = findings reported; 2 = usage error "
-            "(missing / non-existent --path, or an untrusted pyproject config) or "
-            "shellcheck could not be run (missing, or it exceeded the bound)."
-        ),
+        epilog=shellcheck_argv.CLI_EPILOG,
     )
     parser.add_argument(
         "--path",
@@ -409,13 +403,24 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     path: Path = args.path
-    if not path.exists():
-        parser.error(f"--path {path} does not exist")
+    exists = shell_discovery.check_cli_path_exists(path)
+    if exists is None:
+        _print_error("ERROR: --path cannot be resolved (invalid path or symlink loop)")
+        return 2
+    if not exists:
+        parser.error(f"--path {stdio_utf8.spell_unsafe(str(path))} does not exist")
+
+    cli_excludes = shell_discovery.resolve_cli_excludes(args.exclude)
+    if cli_excludes is None:
+        _print_error(
+            "ERROR: --exclude cannot be resolved (invalid path or symlink loop)"
+        )
+        return 2
 
     try:
         config_excludes = read_config_excludes(path)
     except ConfigError as exc:
-        print(f"ERROR: {exc}", file=sys.stderr)
+        _print_error(f"ERROR: {exc}")
         return 2
     # The VCS ignore set is the authoritative statement of "not part of the deliverable".
     # It enters through the exclude channel this gate already has, so nothing about
@@ -424,11 +429,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     ignored: tuple[Path, ...] = (
         () if args.include_ignored else vcs_ignored.ignored_entries(path)
     )
-    excludes: list[Path] = [
-        *config_excludes,
-        *ignored,
-        *(item.resolve() for item in args.exclude),
-    ]
+    excludes: list[Path] = [*config_excludes, *ignored, *cli_excludes]
     files = discover_files(path, excludes)
     # A run that examined NOTHING must not read as verified-clean. When the excludes
     # pruned every candidate, count what was hidden by re-running this tool's own
@@ -440,47 +441,44 @@ def main(argv: Sequence[str] | None = None) -> int:
     hidden = nothing_examined.hidden_count(
         len(files), lambda: len(discover_files(path, list(ignored)))
     )
+    resolved_shellcheck = resolve_shellcheck(args.shellcheck)
     try:
         findings = lint_paths(
-            files, shellcheck=args.shellcheck, timeout=args.timeout_seconds
+            files, shellcheck=resolved_shellcheck, timeout=args.timeout_seconds
         )
     except FileNotFoundError as exc:
         # An absent executable and an argv the OS refused are the same class with the same
         # errno; could_not_run_message asks winerror, because naming the wrong one sends a
         # reader to reinstall a backend that is present and working.
-        print(could_not_run_message(exc, args.shellcheck), file=sys.stderr)
+        _print_error(could_not_run_message(exc, resolved_shellcheck))
         return 2
     except subprocess.TimeoutExpired:
         # Same exit-2 could-not-run channel as a missing executable: shellcheck never
         # finished, so no verdict was reached. Reporting 0 here would be a false clean.
-        print(
+        _print_error(
             f"ERROR: shellcheck exceeded the {args.timeout_seconds:g}s bound and was "
-            "killed; it never finished linting, so this is a could-not-run",
-            file=sys.stderr,
+            "killed; it never finished linting, so this is a could-not-run"
         )
         return 2
     except bounded_run.MemoryLimitExceeded as exc:
-        print(
+        _print_error(
             f"ERROR: shellcheck passed its memory bound of {exc.limit} bytes and was "
-            "killed; it reached no verdict, so this is a could-not-run",
-            file=sys.stderr,
+            "killed; it reached no verdict, so this is a could-not-run"
         )
         return 2
     except bounded_run.MemoryWatchFailed as exc:
-        print(
+        _print_error(
             f"ERROR: shellcheck was killed because its memory bound of {exc.limit} bytes "
-            "could not be watched; it reached no verdict, so this is a could-not-run",
-            file=sys.stderr,
+            "could not be watched; it reached no verdict, so this is a could-not-run"
         )
         return 2
     except CouldNotRun as exc:
-        print(f"ERROR: {exc}", file=sys.stderr)
+        _print_error(f"ERROR: {exc}")
         return 2
-    # The second finding source. shellcheck knows nothing about a script that must be
-    # SOURCED rather than executed, so those checks are this tool's own; they reach
-    # only files carrying the marker. Sorting at the merge point keeps the two sources
-    # interleaved by position instead of grouped by origin, and leaves lint_paths and
-    # format_findings untouched.
+    # Native finding sources: sourced-script checks (SL001-SL003, marker-gated) and
+    # bare-mktemp checks (SL004, every discovered script). Sorting at the merge point
+    # keeps all finding sources interleaved by position instead of grouped by origin,
+    # and leaves lint_paths and format_findings untouched.
     findings = sorted(
         [*findings, *scan_sourced_scripts(files), *scan_bare_mktemp(files)],
         key=lambda f: (f.path, f.line, f.column, f.code),
