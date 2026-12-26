@@ -258,7 +258,9 @@ def build_parser() -> argparse.ArgumentParser:
         epilog=(
             "Runs standalone (Python 3.11+, for the stdlib tomllib). Discovers CLI "
             "files (a .py that constructs argparse.ArgumentParser), pairs each with "
-            "its sibling <name>.md (or the --doc named for a single-file --path), and "
+            "its sibling <name>.md (falling back to the nearest README.md up to the "
+            "scan root during directory scans when no <name>.md exists, or the --doc "
+            "named for a single-file --path), and "
             "runs Check A (hardcoded help default), Check B (the doc's arguments "
             "tables and pasted --help blocks mirror the parser's options, read from "
             "the AST; a missing companion doc gates unless --allow-missing-doc is "
@@ -298,7 +300,8 @@ def build_parser() -> argparse.ArgumentParser:
         "--allow-missing-doc",
         action="store_true",
         default=None,
-        help="Downgrade a missing companion .md from gating to advisory.",
+        help="Downgrade a missing companion .md (or nearest README.md up to the "
+        "scan root) from gating to advisory.",
     )
     parser.add_argument(
         "--doc",

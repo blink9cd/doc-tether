@@ -74,6 +74,64 @@ class ConfigSwitchesTest(unittest.TestCase):
             self._read(body)
         self.assertIn("run_help", str(ctx.exception))
 
+    def test_layered_gate_config_inherits_and_overrides_switches(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            (root / ".git").mkdir()
+            (root / "config" / "gates").mkdir(parents=True)
+            (root / "config" / "gates" / "cli_doc_consistency.toml").write_text(
+                "run_help = true\ncheck_positionals = true\n",
+                encoding="utf-8",
+                newline="\n",
+            )
+            sub = root / "projects" / "demo"
+            sub.mkdir(parents=True)
+            self.assertEqual(
+                mod.read_config_switches(sub), mod.ConfigSwitches(True, True)
+            )
+            (root / ".gates.toml").write_text(
+                "[cli_doc_consistency]\nrun_help = false\n",
+                encoding="utf-8",
+                newline="\n",
+            )
+            self.assertEqual(
+                mod.read_config_switches(sub), mod.ConfigSwitches(False, True)
+            )
+            (sub / ".gates.toml").write_text(
+                "[cli_doc_consistency]\nrun_help = true\n",
+                encoding="utf-8",
+                newline="\n",
+            )
+            with self.assertRaises(pyproject_config.ConfigError):
+                mod.read_config_switches(sub)
+
+    def test_malformed_bool_in_dot_gates_is_a_config_error(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            (root / ".git").mkdir()
+            (root / ".gates.toml").write_text(
+                '[cli_doc_consistency]\ncheck_positionals = "true"\n',
+                encoding="utf-8",
+                newline="\n",
+            )
+            with self.assertRaises(pyproject_config.ConfigError) as ctx:
+                mod.read_config_switches(root)
+            self.assertIn("check_positionals", str(ctx.exception))
+
+    def test_dot_gates_excludes_are_read_with_default_seams(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            (root / ".git").mkdir()
+            (root / ".gates.toml").write_text(
+                '[cli_doc_consistency]\nexclude = ["tests/smoke.py"]\n',
+                encoding="utf-8",
+                newline="\n",
+            )
+            self.assertEqual(
+                mod.read_config_excludes(root),
+                ((root / "tests" / "smoke.py").resolve(),),
+            )
+
 
 class AnalyzeFileSwitchesTest(unittest.TestCase):
     def test_positionals_are_checked_only_when_asked(self) -> None:

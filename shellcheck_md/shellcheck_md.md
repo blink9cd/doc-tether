@@ -316,12 +316,12 @@ Two defenses, both required:
   though the split makes it near-unreachable, because being wrong here costs a reader far
   more than the branch costs to keep.
 
-This tool does not resolve `--shellcheck` with `shutil.which` before asking which ceiling
-binds. `shellcheck` is a real executable rather than an npm `.CMD` shim, and `CreateProcess`
-only ever appends `.exe` to a bare name, so a shim could not be launched here at all, and
-every reachable case is judged correctly from the value as given: a bare name gets the
-32,767 ceiling it will actually run under, and an explicit `--shellcheck` path ending
-`.cmd`/`.bat` gets cmd.exe's tighter 8,191.
+Before calling `chunk_script_paths`, this tool resolves a bare `--shellcheck` name once
+via `resolve_shellcheck` (using `shutil.which` on POSIX and an explicit `PATH` walk that
+skips the current working directory on Windows). That way, both the command-line ceiling
+(`argv_limit_for`) and the `cmd.exe` shim guard judge the actual resolved target: a bare
+name resolving to a real `.exe` gets the 32,767 ceiling, while one resolving to a
+`.cmd`/`.bat` shim gets `cmd.exe`'s tighter 8,191 ceiling and metacharacter refusal.
 
 ## Example
 

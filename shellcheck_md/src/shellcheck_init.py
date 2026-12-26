@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Starter configuration snippets printed by ``shellcheck_md --init``.
 
-Private to ``shellcheck_md`` (the ``src/`` dir ``tool_subdirs`` defines). Keeping the
+Private to ``shellcheck_md`` (under its private ``src/`` directory). Keeping the
 scaffold text in its own module keeps the entry script short and lets tests verify the
 rendered snippets directly.
 """

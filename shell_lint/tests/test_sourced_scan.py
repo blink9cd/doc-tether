@@ -51,7 +51,7 @@ class TestReadTextCapped(unittest.TestCase):
                 self.assertEqual(shell_lint.read_text_capped(path), "abcd")
 
     def test_cap_splitting_multibyte_utf8_decodes_prefix(self) -> None:
-        """L22: hitting the byte cap mid-character must not drop the whole file."""
+        """Hitting the byte cap mid-character must not drop the whole file."""
         with mock.patch.object(shell_lint, "SOURCED_SCAN_BYTES", 4):
             with TemporaryDirectory() as tmp:
                 path = Path(tmp) / "a.sh"

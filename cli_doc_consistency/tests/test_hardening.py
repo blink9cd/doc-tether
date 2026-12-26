@@ -23,7 +23,7 @@ from _fixtures import parse_module  # noqa: E402 - beside this module, via top_l
 
 
 class ReadDocAndRelativeCandidatesTest(unittest.TestCase):
-    """H16: _read_doc OSError handling and relative importer resolution."""
+    """_read_doc OSError handling and relative importer resolution."""
 
     def test_read_doc_oserror_raises_target_error(self) -> None:
         scratch = tempfile.TemporaryDirectory()
@@ -50,7 +50,7 @@ class ReadDocAndRelativeCandidatesTest(unittest.TestCase):
 
 
 class BoundedWalksAndGraphsTest(unittest.TestCase):
-    """M7: class base deduplication, negative memoization, and step budgets."""
+    """Class base deduplication, negative memoization, and step budgets."""
 
     def test_class_bases_deduplicates_duplicate_bases(self) -> None:
         tree = parse_module("class C(A, B, A, B, A):\n    pass\n")
@@ -120,7 +120,7 @@ class BoundedWalksAndGraphsTest(unittest.TestCase):
 
 
 class FileTypeAndSizeBoundTest(unittest.TestCase):
-    """M7: regular file checks, escaping symlinks, and file size bounds."""
+    """Regular file checks, escaping symlinks, and file size bounds."""
 
     def test_size_bound_rejects_oversized_py_and_md(self) -> None:
         scratch = tempfile.TemporaryDirectory()
@@ -196,7 +196,7 @@ class FileTypeAndSizeBoundTest(unittest.TestCase):
 
 
 class BoundedHelpOutputTest(unittest.TestCase):
-    """M7: --run-help bounds captured output bytes and returns RenderFailure."""
+    """--run-help bounds captured output bytes and returns RenderFailure."""
 
     def test_render_help_returns_failure_on_output_overflow(self) -> None:
         scratch = tempfile.TemporaryDirectory()
@@ -215,7 +215,7 @@ class BoundedHelpOutputTest(unittest.TestCase):
 
 
 class DocReadAndExitCodesTest(unittest.TestCase):
-    """M7: custom group defaults, fenced tables, multi-digit and nested exit codes."""
+    """Custom group defaults, fenced tables, multi-digit and nested exit codes."""
 
     def test_parse_help_defaults_reads_custom_argument_group(self) -> None:
         help_text = (
@@ -292,7 +292,7 @@ class DocReadAndExitCodesTest(unittest.TestCase):
 
 
 class ErrorEscapingAndSymlinkLoopTest(unittest.TestCase):
-    """L7: symlink loop handling and control-char escaping on stderr and _ascii_line."""
+    """Symlink loop handling and control-char escaping on stderr and _ascii_line."""
 
     def test_ascii_line_escapes_control_chars(self) -> None:
         escaped = mod._ascii_line("bad\x1b[31mred\x07")

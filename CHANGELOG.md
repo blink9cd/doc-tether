@@ -2,6 +2,22 @@
 
 Notable changes to this project, newest first.
 
+## 0.5.1 - 2026-12-26
+
+### Fixed
+
+- Unified `shell_lint`'s `cmd.exe` shim and metacharacter guard with `shellcheck_md`: it
+  now resolves bare executable names before checking, blocks `cmd`, `cmd.exe`, `%COMSPEC%`,
+  NTFS alternate data streams (`:stream`), trailing dots and spaces, and `\\?\`/`\\.\`
+  device prefixes, and checks the executable path itself for metacharacters.
+- Wrapped `.pre-commit-hooks.yaml` lines to 80 characters for default `yamllint` compliance.
+
+### Documentation
+
+- Corrected stale docs and help strings across `shell_lint`, `shellcheck_md`,
+  `cli_doc_consistency`, and this changelog, and removed internal audit-ID prefixes from
+  test docstrings.
+
 ## 0.5.0 - 2026-12-26
 
 ### Added
@@ -13,7 +29,7 @@ Notable changes to this project, newest first.
 ### Changed
 
 - Hardened `shell_lint` and `shellcheck_md` output escaping, argv/shim handling, and symlink
-  policy, and vendored `atomic_write` for atomic config updates.
+  policy, and vendored `atomic_write` for atomic `.shellcheckrc` scratch copies.
 
 ## 0.4.1 - 2026-12-17
 

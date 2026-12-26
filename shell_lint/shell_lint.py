@@ -273,6 +273,7 @@ def lint_paths(
             "SHELLCHECK_OPTS is set in the environment; unset it so shellcheck "
             "options and rule suppressions cannot be overridden silently"
         )
+    shellcheck = resolve_shellcheck(shellcheck)
     reject_cmd_shim_metachars(shellcheck, paths)
     findings: list[Finding] = []
     for batch in chunk_shell_paths(

@@ -86,7 +86,7 @@ class MainTests(unittest.TestCase):
         self.assertIn("could not run shellcheck", err.getvalue())
 
     def test_main_nonexistent_or_file_root_is_exit_2(self) -> None:
-        """M41a: --root must name an existing directory."""
+        """--root must name an existing directory."""
         with tempfile.TemporaryDirectory() as directory:
             missing = Path(directory) / "missing"
             md = Path(directory) / "x.md"
@@ -102,7 +102,7 @@ class MainTests(unittest.TestCase):
                     self.assertIn("ERROR:", err.getvalue())
 
     def test_invalid_timeout_seconds_is_exit_2(self) -> None:
-        """L24: --timeout-seconds must be a finite positive float."""
+        """--timeout-seconds must be a finite positive float."""
         with tempfile.TemporaryDirectory() as directory:
             for bad in ("0", "-1", "nan", "inf", "not-a-float"):
                 with self.subTest(timeout=bad):
@@ -112,7 +112,7 @@ class MainTests(unittest.TestCase):
                     self.assertEqual(ctx.exception.code, 2)
 
     def test_invalid_glob_pattern_is_exit_2(self) -> None:
-        """L24: --glob must reject absolute paths and '..' traversal."""
+        """--glob must reject absolute paths and '..' traversal."""
         with tempfile.TemporaryDirectory() as directory:
             for bad in ("/etc/*.md", "../*.md", "sub/../../x.md"):
                 with self.subTest(glob=bad):

@@ -92,7 +92,7 @@ class UnreadableMarkdownTests(_TreeCase):
         self.assertEqual(seen, [1])
 
     def test_oversized_markdown_is_unreadable_markdown(self) -> None:
-        """M40a: Markdown reads are capped; oversized files fail with exit 2."""
+        """Markdown reads are capped; oversized files fail with exit 2."""
         md = self.root / "huge.md"
         md.write_text("# " + ("a" * 64) + "\n", encoding="utf-8", newline="\n")
         with mock.patch.object(sut.markdown_selection, "MAX_MARKDOWN_BYTES", 16):

@@ -24,8 +24,6 @@ process and writes no stream.
 from __future__ import annotations
 
 import errno
-import functools
-import operator
 import os
 import stat
 from collections.abc import Sequence
@@ -98,32 +96,28 @@ def _bounded_ancestors(start: Path, *, stop: Path | None = None) -> tuple[Path, 
 
 
 def read_config_excludes(start: Path, *, stop: Path | None = None) -> tuple[Path, ...]:
-    """Resolved ``[tool.shellcheck_md] exclude`` paths from the nearest configuring pyproject.
+    """Resolved ``shellcheck_md`` ``exclude`` paths across layered gate configs.
 
     Walks *start* and its ancestors (bounded by *stop*, the enclosing repository root, or
-    before a sticky world-writable directory) for a ``pyproject.toml`` that has a
-    ``[tool.shellcheck_md]`` table, and reads its ``exclude`` via ``pyproject_config`` in
-    a single read. A pyproject without the table is passed over; a malformed file, a
-    non-table ``[tool]`` or ``[tool.shellcheck_md]``, or a non-list / non-string
-    ``exclude`` raises :class:`ConfigError` without disclosing absolute directory paths.
+    before a sticky world-writable directory), plus descendant ``.gates.toml`` files,
+    reading ``config/gates/shellcheck_md.toml``, legacy ``pyproject.toml``
+    ``[tool.shellcheck_md]``, and ``.gates.toml`` ``[shellcheck_md]`` via
+    ``pyproject_config.read_gate_path_lists``. A malformed file, a non-table
+    ``[tool]``, ``[tool.shellcheck_md]``, or ``[shellcheck_md]``, or a non-list /
+    non-string ``exclude`` raises :class:`ConfigError` without disclosing absolute
+    directory paths.
     """
     ancestors = _bounded_ancestors(start, stop=stop)
-    pyprojects = pyproject_config.chain(
-        ancestors[0], stop=ancestors[-1], is_file=pyproject_config.default_is_file
+    lists = pyproject_config.read_gate_path_lists(
+        _CONFIG_TABLE,
+        ancestors[0],
+        keys=("exclude",),
+        stop=ancestors[-1],
+        walk_down=True,
+        is_file=pyproject_config.default_is_file,
+        read_text=pyproject_config.default_read_text,
     )
-    for pyproject in pyprojects:
-        lists = pyproject_config.read_path_lists_if_present(
-            ancestors[0],
-            table=_CONFIG_TABLE,
-            keys=("exclude",),
-            is_file=functools.partial(operator.eq, pyproject),
-            read_text=pyproject_config.default_read_text,
-            stop=ancestors[-1],
-        )
-        if lists is None:
-            continue
-        return tuple(lists["exclude"])
-    return ()
+    return lists["exclude"]
 
 
 def should_exclude(path: Path, excludes: Sequence[Path]) -> bool:

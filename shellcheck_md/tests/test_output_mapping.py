@@ -36,7 +36,7 @@ class ParseShellcheckLineTests(unittest.TestCase):
         self.assertIsNone(sut.parse_shellcheck_line("bad-head [SC2086]"))
 
     def test_many_spaces_stay_linear_without_redos(self) -> None:
-        """H13: parse_shellcheck_line must not backtrack cubically on spaces."""
+        """parse_shellcheck_line must not backtrack cubically on spaces."""
         pathological = "a.sh:1:1: warning: " + (" " * 4000) + "no-code"
         start = time.perf_counter()
         self.assertIsNone(sut.parse_shellcheck_line(pathological))

@@ -91,7 +91,7 @@ class TestMain(unittest.TestCase):
         self.assertEqual(ctx.exception.code, 2)
 
     def test_nul_byte_in_path_or_exclude_is_exit_2(self) -> None:
-        """L22: NUL bytes or symlink loops in --path or --exclude must exit 2."""
+        """NUL bytes or symlink loops in --path or --exclude must exit 2."""
         code, _out, err = self._run(["--path", "bad\x00.sh"])
         self.assertEqual(code, 2)
         self.assertIn("ERROR:", err)

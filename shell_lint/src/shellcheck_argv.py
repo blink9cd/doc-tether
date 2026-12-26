@@ -26,6 +26,7 @@ Pure: no filesystem access, no subprocess, no stream writes. Reached through the
 from __future__ import annotations
 
 import os
+import posixpath
 import shutil
 import sys
 from collections.abc import Sequence
@@ -63,8 +64,10 @@ _STATUS_FINDINGS = 1
 _STATUS_PARTIAL = 2
 _STATUS_MEANINGS = {3: "bad syntax or options", 4: "an unknown output format"}
 
-# Suffixes executed via cmd.exe on Windows, plus characters cmd.exe interprets.
+# Executables that hand their command line to cmd.exe on Windows, and the metacharacters
+# cmd.exe interprets even inside double quotes or bare tokens.
 _CMD_SHIM_SUFFIXES = frozenset({".cmd", ".bat"})
+_CMD_EXECUTABLES = frozenset({"cmd", "cmd.exe"})
 _CMD_METACHARS = frozenset('&^%!()<>|"\r\n')
 _DEFAULT_PATHEXT = ".COM;.EXE;.BAT;.CMD"
 
@@ -104,7 +107,7 @@ def _is_explicit_path(executable: str) -> bool:
     return os.altsep is not None and os.altsep in executable
 
 
-def resolve_shellcheck(executable: str, *, platform: str = sys.platform) -> str:
+def resolve_shellcheck(executable: str, *, platform: str | None = None) -> str:
     """Resolve bare *executable* on PATH once, excluding Windows CWD matches.
 
     An explicit path (absolute or containing a separator) is returned unchanged. When a
@@ -113,7 +116,8 @@ def resolve_shellcheck(executable: str, *, platform: str = sys.platform) -> str:
     """
     if _is_explicit_path(executable):
         return executable
-    if platform != "win32":
+    active_platform = sys.platform if platform is None else platform
+    if active_platform != "win32":
         return shutil.which(executable) or executable
     pathext = [
         ext
@@ -133,15 +137,88 @@ def resolve_shellcheck(executable: str, *, platform: str = sys.platform) -> str:
     return executable
 
 
-def reject_cmd_shim_metachars(shellcheck: str, paths: Sequence[Path]) -> None:
-    """Raise :class:`CouldNotRun` if a ``.cmd``/``.bat`` shim would receive cmd metachars."""
-    if Path(shellcheck).suffix.lower() not in _CMD_SHIM_SUFFIXES:
+def _strip_windows_drive(text: str) -> tuple[str, str]:
+    """Split a leading ``X:`` drive prefix from *text*, lowercasing the drive."""
+    if len(text) >= 2 and text[1] == ":" and text[0].isalpha():
+        return text[:2].lower(), text[2:]
+    return "", text
+
+
+def _normalize_windows_component(component: str) -> str:
+    """Strip NTFS ADS ``:stream`` and Windows trailing dots/spaces; keep ``.`` / ``..``."""
+    if component in (".", ".."):
+        return component
+    return component.split(":", 1)[0].rstrip(" .").lower()
+
+
+def _normalized_windows_basename(executable: str) -> str:
+    """Normalized final filename component of *executable* for Windows cmd-shim checks."""
+    cleaned = executable.strip().strip('"').replace("\\", "/").rstrip("/")
+    if not cleaned:
+        return ""
+    if "/" not in cleaned:
+        _, cleaned = _strip_windows_drive(cleaned)
+    return _normalize_windows_component(cleaned.rsplit("/", 1)[-1])
+
+
+def _normalized_windows_path(raw: str) -> str:
+    """Normalize a Windows executable path for ``%COMSPEC%`` comparison."""
+    text = raw.strip().strip('"').replace("\\", "/")
+    if text.startswith(("//?/", "//./")):
+        text = text[4:]
+    prefix, text = _strip_windows_drive(text)
+    parts = [
+        norm for part in text.split("/") if (norm := _normalize_windows_component(part))
+    ]
+    joined = "/".join(parts)
+    if prefix:
+        return f"{prefix}{posixpath.normpath('/' + joined)}"
+    return posixpath.normpath(joined)
+
+
+def is_cmd_invoked_executable(executable: str, *, comspec: str | None = None) -> bool:
+    """True when *executable* is a ``.cmd``/``.bat`` shim, ``cmd.exe``, or ``%COMSPEC%``."""
+    name = _normalized_windows_basename(executable)
+    if not name:
+        return False
+    if any(name.endswith(suffix) for suffix in _CMD_SHIM_SUFFIXES):
+        return True
+    if name in _CMD_EXECUTABLES:
+        return True
+    env_comspec = os.environ.get("COMSPEC", "") if comspec is None else comspec
+    if env_comspec:
+        norm_comspec = _normalized_windows_path(env_comspec)
+        norm_exe = _normalized_windows_path(executable)
+        if norm_exe == norm_comspec:
+            return True
+        if (
+            "/" not in executable
+            and "\\" not in executable
+            and name == _normalized_windows_basename(env_comspec)
+        ):
+            return True
+    return False
+
+
+def reject_cmd_shim_metachars(
+    shellcheck: str,
+    paths: Sequence[Path],
+    *,
+    comspec: str | None = None,
+) -> None:
+    """Raise :class:`CouldNotRun` if a cmd.exe-parsed executable would receive cmd metachars."""
+    if not is_cmd_invoked_executable(shellcheck, comspec=comspec):
         return
+    if any(char in _CMD_METACHARS for char in shellcheck):
+        raise CouldNotRun(
+            f"refusing to invoke cmd.exe-parsed executable {shellcheck!r} "
+            "containing cmd.exe metacharacters"
+        )
     for path in paths:
         if any(char in _CMD_METACHARS for char in str(path)):
             raise CouldNotRun(
-                f"refusing to invoke .cmd/.bat shim {shellcheck!r} with a path "
-                "containing cmd.exe metacharacters"
+                f"refusing to invoke cmd.exe-parsed executable {shellcheck!r} with a "
+                "path containing cmd.exe metacharacters"
             )
 
 
@@ -163,8 +240,11 @@ def build_shellcheck_args(shellcheck: str, paths: Sequence[Path]) -> list[str]:
     One owner for the command line, because it is both SENT and MEASURED: the splitter sizes
     each batch against this function's output with no paths, so a flag added here is charged
     to every batch automatically instead of quietly eating into the budget.
-    ``--`` ends option parsing so filenames starting with ``-`` are never read as flags.
+    ``--`` ends option parsing so filenames starting with ``-`` are never read as flags,
+    and cmd.exe metacharacters are refused when invoking a ``.cmd``/``.bat`` shim,
+    ``cmd.exe``, or ``%COMSPEC%``.
     """
+    reject_cmd_shim_metachars(shellcheck, paths)
     return [shellcheck, GCC_FORMAT_FLAG, "--", *(str(p) for p in paths)]
 
 
@@ -239,8 +319,8 @@ def judge_batch(returncode: int, output: str, findings_count: int) -> None:
     """Validate one batch's exit status against its parsed gcc-format finding count.
 
     Raises :class:`CouldNotRun` when the status and output disagree, when status 0 carries
-    non-empty unparsed output (such as a version banner or ``SHELLCHECK_OPTS=-f json``),
-    or when shellcheck exits with status 2 (partial) or 3+ (error) or a signal.
+    non-empty unparsed output (such as a version banner or a wrapper emitting non-gcc
+    output), or when shellcheck exits with status 2 (partial) or 3+ (error) or a signal.
     """
     if returncode == _STATUS_CLEAN:
         if findings_count > 0:
@@ -252,8 +332,9 @@ def judge_batch(returncode: int, output: str, findings_count: int) -> None:
         if output.strip():
             raise CouldNotRun(
                 "shellcheck exited 0 (clean), yet emitted unexpected output that did not "
-                "parse as gcc-format findings. Is SHELLCHECK_OPTS changing the output "
-                "format? Output tail:\n" + output_tail(output)
+                "parse as gcc-format findings. Is a wrapper or non-standard shellcheck "
+                "binary changing the output format? Output tail:\n"
+                + output_tail(output)
             )
         return
     if returncode == _STATUS_FINDINGS:
@@ -261,8 +342,8 @@ def judge_batch(returncode: int, output: str, findings_count: int) -> None:
             return
         raise CouldNotRun(
             "shellcheck exited 1, which means it found something, but none of its output "
-            "parsed as a gcc-format finding. Is SHELLCHECK_OPTS changing the output "
-            "format? Output tail:\n" + output_tail(output)
+            "parsed as a gcc-format finding. Is a wrapper or non-standard shellcheck "
+            "binary changing the output format? Output tail:\n" + output_tail(output)
         )
     if returncode == _STATUS_PARTIAL:
         raise CouldNotRun(

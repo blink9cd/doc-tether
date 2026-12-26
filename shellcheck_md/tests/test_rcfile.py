@@ -74,7 +74,7 @@ class NearestRcfileTests(_TreeCase):
         self.assertIsNone(sut.nearest_rcfile(self.root, stop=self.root))
 
     def test_walk_stops_at_enclosing_repo_root(self) -> None:
-        """M40b: nearest_rcfile must not climb past an enclosing .git repo root."""
+        """nearest_rcfile must not climb past an enclosing .git repo root."""
         self._write(".shellcheckrc", "disable=SC2034\n")
         repo = self.root / "repo"
         (repo / ".git").mkdir(parents=True)
@@ -200,7 +200,7 @@ class SymlinkedRcfileTests(_TreeCase):
             sut.lint_markdown([self.md])
 
     def test_oversized_rc_file_is_refused(self) -> None:
-        """M40a: staging .shellcheckrc enforces a size cap via read_bytes_nofollow."""
+        """Staging .shellcheckrc enforces a size cap via read_bytes_nofollow."""
         big = self._write("big/.shellcheckrc", "x" * 70_000)
         md = self._write("big/doc.md", _BLOCK)
         self.assertTrue(big.is_file())

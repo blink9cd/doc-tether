@@ -228,7 +228,7 @@ python cli_doc_consistency.py --path PATH [--exclude PATH ...] [--json] [--allow
 | `--path PATH` | yes | none | A Python CLI file, or a directory walked for CLI files. |
 | `--exclude PATH` | no | none | File/dir to skip while walking (repeatable); unioned with `[tool.cli_doc_consistency].exclude`. |
 | `--json` | no | off | Emit a machine-readable JSON report. |
-| `--allow-missing-doc` | no | off | Downgrade a missing companion `.md` from gating to advisory. |
+| `--allow-missing-doc` | no | off | Downgrade a missing companion `.md` (or nearest `README.md` up to the scan root) from gating to advisory. |
 | `--doc PATH` | no | none | The doc to check instead of the sibling `<name>.md` (a README, say). Needs `--path` to name one CLI file: with a directory it exits `2`, and so does a `--doc` that does not exist. |
 | `--run-help` | no | off | Executes `<python> <tool> --help` with a scrubbed environment, a bounded output cap, and a memory bound (enforced on macOS and Linux; Windows enforces timeout and output-size bounds only) to compare documented defaults (see the security note above). Required explicitly; `pyproject.toml` cannot enable execution alone. |
 | `--no-run-help` | no | off | Never execute the target. Retained for explicit refusal; cannot be combined with `--run-help`. |

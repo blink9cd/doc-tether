@@ -74,7 +74,7 @@ class DiscoverMarkdownFilesTests(unittest.TestCase):
 
     @unittest.skipIf(sys.platform == "win32", "POSIX symlinks")
     def test_skips_symlinked_markdown_escaping_root(self) -> None:
-        """M40c: symlinked Markdown files escaping --root must not be discovered."""
+        """Symlinked Markdown files escaping --root must not be discovered."""
         with tempfile.TemporaryDirectory() as directory:
             base = Path(directory)
             root = base / "proj"
@@ -148,11 +148,11 @@ class TestConfigExcludes(unittest.TestCase):
             )
             with self.assertRaises(sut.ConfigError) as ctx:
                 sut.read_config_excludes(base, stop=base)
-            # M40b: error message must not disclose the absolute directory path.
+            # Error message must not disclose the absolute directory path.
             self.assertNotIn(str(base.resolve()), str(ctx.exception))
 
     def test_deeply_nested_toml_raises_config_error(self) -> None:
-        """M40b: RecursionError during TOML parsing must become ConfigError."""
+        """RecursionError during TOML parsing must become ConfigError."""
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
             (base / "pyproject.toml").write_text(
@@ -164,7 +164,7 @@ class TestConfigExcludes(unittest.TestCase):
                 sut.read_config_excludes(base, stop=base)
 
     def test_unresolvable_path_and_sticky_world_writable_boundary(self) -> None:
-        """M40b: NUL/unresolvable paths raise ConfigError; walk stops before sticky dirs."""
+        """NUL/unresolvable paths raise ConfigError; walk stops before sticky dirs."""
         with self.assertRaises(sut.ConfigError):
             sut.read_config_excludes(Path("bad\x00dir"))
         with tempfile.TemporaryDirectory() as tmp:
@@ -284,20 +284,72 @@ class TestConfigExcludes(unittest.TestCase):
                 ((base / "sub" / "vendor").resolve(),),
             )
 
-    def test_a_nearer_table_without_exclude_still_wins(self) -> None:
+    def test_a_nearer_table_without_exclude_inherits_ancestor_excludes(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
             (base / "pyproject.toml").write_text(
                 '[tool.shellcheck_md]\nexclude = ["vendor"]\n',
                 encoding="utf-8",
-                newline="",
+                newline="\n",
             )
             sub = base / "sub"
             sub.mkdir()
             (sub / "pyproject.toml").write_text(
-                "[tool.shellcheck_md]\n", encoding="utf-8", newline=""
+                "[tool.shellcheck_md]\n", encoding="utf-8", newline="\n"
             )
-            self.assertEqual(sut.read_config_excludes(sub, stop=base), ())
+            self.assertEqual(
+                sut.read_config_excludes(sub, stop=base),
+                ((base / "vendor").resolve(),),
+            )
+
+    def test_dot_gates_target_and_descendant_excludes_are_honored(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            (base / ".gates.toml").write_text(
+                '[shellcheck_md]\nexclude = ["top_skip"]\n',
+                encoding="utf-8",
+                newline="\n",
+            )
+            sub = base / "sub"
+            sub.mkdir()
+            (sub / ".gates.toml").write_text(
+                '[shellcheck_md]\nexclude = ["nested_skip"]\n',
+                encoding="utf-8",
+                newline="\n",
+            )
+            self.assertEqual(
+                sut.read_config_excludes(base, stop=base),
+                (
+                    (base / "top_skip").resolve(),
+                    (sub / "nested_skip").resolve(),
+                ),
+            )
+
+    def test_config_gates_shellcheck_md_toml_is_honored(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            (repo / ".git").mkdir()
+            gates = repo / "config" / "gates"
+            gates.mkdir(parents=True)
+            (gates / "shellcheck_md.toml").write_text(
+                'exclude = ["samples"]\n',
+                encoding="utf-8",
+                newline="\n",
+            )
+            sub = repo / "docs"
+            sub.mkdir()
+            (sub / ".gates.toml").write_text(
+                '[shellcheck_md]\nexclude = ["drafts"]\n',
+                encoding="utf-8",
+                newline="\n",
+            )
+            self.assertEqual(
+                sut.read_config_excludes(sub),
+                (
+                    (repo / "samples").resolve(),
+                    (sub / "drafts").resolve(),
+                ),
+            )
 
     def test_a_table_that_is_not_a_table_raises(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

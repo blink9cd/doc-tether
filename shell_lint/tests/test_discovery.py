@@ -112,7 +112,7 @@ class TestIterShellFiles(unittest.TestCase):
             )
 
     def test_skips_symlinks_and_fifos_without_hanging(self) -> None:
-        """M36: symlinks and FIFOs must be skipped rather than followed or blocking."""
+        """Symlinks and FIFOs must be skipped rather than followed or blocking."""
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp) / "tree"
             root.mkdir()

@@ -276,7 +276,7 @@ class TestSecurityHardening(unittest.TestCase):
                 os.chdir(previous)
 
     def test_shellcheck_opts_fails_closed_even_for_suppressing_flags(self) -> None:
-        """M38a: any non-empty SHELLCHECK_OPTS must raise CouldNotRun (exit 2)."""
+        """Any non-empty SHELLCHECK_OPTS must raise CouldNotRun (exit 2)."""
         with mock.patch.dict(os.environ, {"SHELLCHECK_OPTS": "-e SC2086"}):
             with mock.patch.object(
                 shell_lint, "_run_shellcheck", return_value=(0, "")
@@ -286,7 +286,7 @@ class TestSecurityHardening(unittest.TestCase):
                 fake.assert_not_called()
 
     def test_cmd_shim_rejects_metacharacters_in_paths(self) -> None:
-        """M38b: .cmd/.bat shim invocations must reject cmd.exe metacharacters."""
+        """cmd.exe-parsed invocations must reject cmd.exe metacharacters."""
         with mock.patch.dict(os.environ, {"SHELLCHECK_OPTS": ""}):
             with mock.patch.object(
                 shell_lint, "_run_shellcheck", return_value=(0, "")
@@ -304,10 +304,66 @@ class TestSecurityHardening(unittest.TestCase):
                     [],
                 )
 
+    def test_cmd_shim_guard_blocks_cmd_variants_ads_trailing_and_comspec(self) -> None:
+        """Guard blocks cmd/cmd.exe, %COMSPEC%, NTFS ADS, trailing dots/spaces, and device prefixes."""
+        metachar_paths = [Path("a&calc.sh")]
+        cmd_variants = (
+            "cmd",
+            "cmd.exe",
+            "CMD.EXE",
+            r"C:\Windows\System32\cmd.exe",
+            "sc.cmd.",
+            "sc.cmd ",
+            "sc.cmd::$DATA",
+            "sc.bat::$DATA",
+            "cmd.exe.",
+            "cmd.exe::$DATA",
+            r"C:\custom\mysh.exe",
+            r"\\?\C:\custom\mysh.exe",
+            r"\\.\C:\custom\mysh.exe",
+            "mysh.exe",
+        )
+        for exe in cmd_variants:
+            with self.subTest(exe=exe):
+                with self.assertRaises(shell_lint.CouldNotRun):
+                    shell_lint.shellcheck_argv.reject_cmd_shim_metachars(
+                        exe, metachar_paths, comspec=r"C:\custom\mysh.exe"
+                    )
+
+    def test_cmd_shim_guard_blocks_metachars_in_executable_path(self) -> None:
+        """Guard checks the executable path itself for cmd.exe metacharacters."""
+        with self.assertRaises(shell_lint.CouldNotRun):
+            shell_lint.shellcheck_argv.reject_cmd_shim_metachars(
+                r"C:\dir&evil\sc.cmd", [Path("safe.sh")], comspec=""
+            )
+
+    def test_cmd_shim_guard_allows_safe_paths_and_non_cmd_executables(self) -> None:
+        """Safe paths under a shim and non-cmd executables with & in path pass."""
+        guard = shell_lint.shellcheck_argv.reject_cmd_shim_metachars
+        guard("sc.cmd", [Path("safe.sh")], comspec="")
+        guard("shellcheck", [Path("a&b.sh")], comspec=r"C:\Windows\System32\cmd.exe")
+        guard("", [Path("a&b.sh")], comspec="")
+        guard(r"C:\tools\shellcheck.exe", [Path("a&b.sh")], comspec="")
+        guard("C:sc.exe", [Path("a&b.sh")], comspec="")
+
+    def test_windows_path_normalization_handles_segment_ads_and_dot_segments(
+        self,
+    ) -> None:
+        """Path normalization strips segment ADS and resolves dot segments."""
+        norm = shell_lint.shellcheck_argv._normalized_windows_path
+        self.assertEqual(norm(r"C:\a:stream\mysh.exe"), "c:/a/mysh.exe")
+        self.assertEqual(norm(r"C:\:stream\custom\mysh.exe"), "c:/custom/mysh.exe")
+        self.assertEqual(norm(r"C:\other\..\custom\mysh.exe"), "c:/custom/mysh.exe")
+        self.assertEqual(norm(r"C:\.\custom\mysh.exe"), "c:/custom/mysh.exe")
+        self.assertEqual(norm(r"custom\mysh.exe"), "custom/mysh.exe")
+        is_cmd = shell_lint.shellcheck_argv.is_cmd_invoked_executable
+        self.assertTrue(is_cmd(r"C:\a:stream\mysh.exe", comspec=r"C:\a\mysh.exe"))
+        self.assertFalse(is_cmd(r"C:\a:stream\mysh.exe", comspec=r"C:\stream\mysh.exe"))
+
     def test_resolve_shellcheck_handles_explicit_posix_and_win32_without_cwd(
         self,
     ) -> None:
-        """M38b: resolve_shellcheck resolves bare names on PATH and skips Windows CWD."""
+        """resolve_shellcheck resolves bare names on PATH and skips Windows CWD."""
         self.assertEqual(
             shell_lint.resolve_shellcheck("/usr/bin/shellcheck", platform="linux"),
             "/usr/bin/shellcheck",
@@ -345,7 +401,7 @@ class TestSecurityHardening(unittest.TestCase):
                 )
 
     def test_combine_output_separates_non_empty_streams_with_newline(self) -> None:
-        """L22: stdout lacking a trailing newline must not weld onto stderr."""
+        """stdout lacking a trailing newline must not weld onto stderr."""
         self.assertEqual(shell_lint.combine_output("a", "b"), "a\nb")
         self.assertEqual(shell_lint.combine_output("a\n", "b"), "a\nb")
         self.assertEqual(shell_lint.combine_output("", "b"), "b")

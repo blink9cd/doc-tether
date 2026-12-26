@@ -35,7 +35,7 @@ import os
 import stat
 import sys
 import tokenize
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -162,17 +162,12 @@ class ConfigSwitches:
     check_positionals: bool
 
 
-def _require_bool(values: dict[str, object], key: str) -> bool:
-    """*key*'s value as a bool (absent -> False); anything else is a :class:`ConfigError`.
-
-    Strict on purpose: a quoted ``"true"`` or a ``1`` read as truthy would work by
-    accident, and a ``"false"`` read the same way would switch a check on while saying
-    off, so a value that is not a TOML boolean stops the gate instead.
-    """
+def _require_bool(values: Mapping[str, object], key: str) -> bool:
+    """*key*'s value as a bool (absent -> False); anything else is a :class:`ConfigError`."""
     value = values.get(key, False)
     if not isinstance(value, bool):
         raise ConfigError(
-            f"[tool.{_CONFIG_TABLE}].{key} must be true or false, "
+            f"[{_CONFIG_TABLE}].{key} must be true or false, "
             f"not {type(value).__name__} {value!r}"
         )
     return value
@@ -184,21 +179,27 @@ def read_config_switches(
     is_file: pyproject_config.IsFileFn = pyproject_config.default_is_file,
     read_text: pyproject_config.ReadTextFn = pyproject_config.default_read_text,
 ) -> ConfigSwitches:
-    """``run_help`` and ``check_positionals`` from the nearest pyproject above *start*.
+    """``run_help`` and ``check_positionals`` merged across layered gate configs above *start*.
 
-    The same nearest-file walk, parse and malformed-stops rule as the exclude read,
-    through ``pyproject_config.read_tool_table``; that library deliberately owns path
-    lists only, so validating these scalars is this module's job. A missing pyproject,
-    table or key leaves the switch off.
+    Reads ``config/gates/cli_doc_consistency.toml``, legacy ``pyproject.toml``, and
+    ``.gates.toml`` from lowest to highest precedence; a closer layer overrides any key
+    it declares while inheriting omitted keys (defaulting to ``False``).
     """
-    found = pyproject_config.read_tool_table(
-        start, table=_CONFIG_TABLE, is_file=is_file, read_text=read_text
+    sources = pyproject_config.read_gate_sources(
+        _CONFIG_TABLE,
+        start,
+        walk_down=False,
+        is_file=is_file,
+        read_text=read_text,
     )
-    values = found[1] if found is not None else {}
-    return ConfigSwitches(
-        run_help=_require_bool(values, _RUN_HELP_KEY),
-        check_positionals=_require_bool(values, _CHECK_POSITIONALS_KEY),
-    )
+    run_help = False
+    check_positionals = False
+    for source in sources:
+        if _RUN_HELP_KEY in source.table:
+            run_help = _require_bool(source.table, _RUN_HELP_KEY)
+        if _CHECK_POSITIONALS_KEY in source.table:
+            check_positionals = _require_bool(source.table, _CHECK_POSITIONALS_KEY)
+    return ConfigSwitches(run_help=run_help, check_positionals=check_positionals)
 
 
 # ---------------------------------------------------------------------------

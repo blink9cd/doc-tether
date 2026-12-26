@@ -146,7 +146,7 @@ class TestIterCodeLines(unittest.TestCase):
         self.assertEqual(_scan(text), [])
 
     def test_here_string_does_not_open_heredoc(self) -> None:
-        """H12: bash here-strings (<<<) must not swallow the rest of the file."""
+        """Bash here-strings (<<<) must not swallow the rest of the file."""
         text = "read -r val <<<foo\nexit 1\nset -e\n"
         self.assertEqual([n for n, _ in shell_lint.iter_code_lines(text)], [1, 2, 3])
         self.assertEqual(_scan(text, guard=False), ["SL001", "SL002", "SL003"])
@@ -193,7 +193,7 @@ class TestExitCheck(unittest.TestCase):
         self.assertEqual([(f.line, f.column) for f in findings], [(3, 8)])
 
     def test_many_exit_calls_on_one_line_stay_linear(self) -> None:
-        """M37: _find_command_uses must scan paren depth incrementally in O(N)."""
+        """_find_command_uses must scan paren depth incrementally in O(N)."""
         line = ";exit" * 4000
         start = time.perf_counter()
         findings = shell_lint.check_exit_calls(Path("s.sh"), [(1, line)])

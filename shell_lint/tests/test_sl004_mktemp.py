@@ -99,7 +99,7 @@ class TestFlagged(unittest.TestCase):
         self.assertEqual(len(_find("a=$(mktemp -d); b=$(mktemp)\n")), 2)
 
     def test_many_mktemp_calls_on_one_line_stay_linear(self) -> None:
-        """M37: _bare_uses_on_line must track string/substitution state in O(N)."""
+        """_bare_uses_on_line must track string/substitution state in O(N)."""
         line = ";mktemp" * 4000
         start = time.perf_counter()
         findings = shell_lint.find_bare_mktemp([line])
@@ -130,7 +130,7 @@ class TestNotFlagged(unittest.TestCase):
         self.assertEqual([number for number, _ in _find(text)], [4])
 
     def test_here_string_does_not_suppress_sl004(self) -> None:
-        """H12: a bash here-string (<<<) must not skip subsequent bare mktemp calls."""
+        """A bash here-string (<<<) must not skip subsequent bare mktemp calls."""
         text = "cat <<<word\nd=$(mktemp -d)\n"
         self.assertEqual([number for number, _ in _find(text)], [2])
 

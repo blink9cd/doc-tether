@@ -133,7 +133,7 @@ class CreationModeTest(Scratch):
             self.assertEqual(self.leftovers(), [])
 
     def test_staging_name_caps_long_ascii_and_utf8_target_names(self) -> None:
-        # long target names must be bounded so affixes never exceed 255 bytes.
+        # Long target names must be bounded so affixes never exceed 255 bytes.
         long_ascii = "a" * 250
         long_utf8 = "\u00e9" * 150
         for target_name in (long_ascii, long_utf8):
