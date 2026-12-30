@@ -3,7 +3,7 @@
 
 Private to ``shellcheck_md`` -- it lives in that folder's ``src/``, and nothing outside this
 tool folder may import it. The name is specific rather than a bare ``launch.py`` for the
-reason ``fence_findings`` gives: every ``src/`` in this family goes on ``sys.path`` as a
+reason ``fence_findings`` gives: a tool's ``src/`` goes on ``sys.path`` as a
 directory, so a generic module name would collide in a process importing two tools.
 
 The one place this tool hands text it did not write to a native binary. A fence comes from
@@ -25,10 +25,11 @@ import sys
 from collections.abc import Sequence
 
 import bounded_run
+import shell_lint
 from shellcheck_invocation import CouldNotRun
 
-# The memory bound on one shellcheck call's process tree, in bytes. Measured: the whole
-# workspace's fences (about 2,300 blocks) peaked near 65 MB in one call, so 2 GiB is some
+# The memory bound on one shellcheck call's process tree, in bytes. A large documentation
+# tree (about 2,300 blocks) peaked near 65 MB in one call, so 2 GiB is some
 # thirty times that, while a pathological heredoc reaches it at around 130,000 lines.
 MEMORY_LIMIT_BYTES = 2 << 30
 
@@ -67,4 +68,6 @@ def run_shellcheck(
             f"shellcheck was killed: its memory bound of {exc.limit} bytes could not be "
             "watched, so the run reached no verdict"
         ) from exc
-    return completed.returncode, completed.stdout + completed.stderr
+    return completed.returncode, shell_lint.combine_output(
+        completed.stdout, completed.stderr
+    )

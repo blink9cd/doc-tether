@@ -80,6 +80,16 @@ class RunShellcheckTests(unittest.TestCase):
             memory_limit=shellcheck_launch.MEMORY_LIMIT_BYTES,
         )
 
+    def test_stdout_without_trailing_newline_does_not_weld_onto_stderr(self) -> None:
+        done = subprocess.CompletedProcess(
+            ["sc"], 1, "a.sh:1:1: warning: msg [SC2086]", "stderr line\n"
+        )
+        with mock.patch.object(
+            shellcheck_launch.bounded_run, "run_bounded", return_value=done
+        ):
+            result = shellcheck_launch.run_shellcheck(["sc", "a.sh"], 7.5, "linux")
+        self.assertEqual(result, (1, "a.sh:1:1: warning: msg [SC2086]\nstderr line\n"))
+
     def test_an_unwatched_platform_runs_with_the_timeout_alone(self) -> None:
         done = subprocess.CompletedProcess(["sc"], 0, "", "")
         with mock.patch.object(
@@ -108,7 +118,9 @@ class CliBreachTests(unittest.TestCase):
         md.write_text(_DOC, encoding="utf-8", newline="\n")
         out, err = io.StringIO(), io.StringIO()
         with mock.patch("sys.stdout", out), mock.patch("sys.stderr", err):
-            code = sut.main(["--shellcheck", "sc", "--files", str(md)])
+            code = sut.main(
+                ["--shellcheck", str(Path(directory) / "sc"), "--files", str(md)]
+            )
         return code, out.getvalue(), err.getvalue()
 
     def test_the_cli_reports_a_breach_as_exit_2_with_no_report(self) -> None:

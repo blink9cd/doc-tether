@@ -46,11 +46,15 @@ FLAGGED: tuple[str, ...] = (
     "cd /x && mktemp -d",
     "true; mktemp -d",
     "mktemp -d 2>/dev/null",
+    "mktemp -d 2>&1",
+    "mktemp -d 1>&2",
+    "mktemp -d 2>|out",
     'if d="$(mktemp -d)"; then :; fi',
     "if mktemp -d >/dev/null; then :; fi",
     'local tmp; tmp="$(mktemp -d -t "x.XXXXXX")"',
     "mktemp --dry-run",
     'echo "$(mktemp)"',
+    'echo "$( (echo a); mktemp -d)"',
     "  mktemp -d | read -r d",
     "echo 'a;b' && mktemp -d",
     'echo "a;b" && mktemp -d',
@@ -115,6 +119,17 @@ class TestFlagged(unittest.TestCase):
     def test_code_and_severity_are_public(self) -> None:
         self.assertEqual(shell_lint.CHECK_BARE_MKTEMP, "SL004")
         self.assertEqual(shell_lint.MKTEMP_SEVERITY, "error")
+
+    def test_form_feed_and_line_separator_do_not_shift_line_numbers(self) -> None:
+        with TemporaryDirectory() as tmp:
+            script = Path(tmp) / "ff.sh"
+            script.write_text(
+                "#!/bin/bash\necho 'a\x0cb\u2028c'\nmktemp -d\n",
+                encoding="utf-8",
+                newline="\n",
+            )
+            findings = shell_lint.scan_bare_mktemp([script])
+        self.assertEqual([(f.line, f.code) for f in findings], [(3, "SL004")])
 
 
 class TestNotFlagged(unittest.TestCase):

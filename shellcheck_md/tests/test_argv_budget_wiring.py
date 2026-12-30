@@ -361,14 +361,19 @@ class ShellcheckArgvHardeningTests(unittest.TestCase):
     def test_windows_path_normalization_handles_segment_ads_and_dot_segments(
         self,
     ) -> None:
-        norm = sut.shellcheck_invocation._normalized_windows_path
-        self.assertEqual(norm(r"C:\a:stream\mysh.exe"), "c:/a/mysh.exe")
-        self.assertEqual(norm(r"C:\:stream\custom\mysh.exe"), "c:/custom/mysh.exe")
-        self.assertEqual(norm(r"C:\other\..\custom\mysh.exe"), "c:/custom/mysh.exe")
-        self.assertEqual(norm(r"C:\.\custom\mysh.exe"), "c:/custom/mysh.exe")
         self.assertTrue(
             sut.shellcheck_invocation.is_cmd_invoked_executable(
                 r"C:\a:stream\mysh.exe", comspec=r"C:\a\mysh.exe"
+            )
+        )
+        self.assertTrue(
+            sut.shellcheck_invocation.is_cmd_invoked_executable(
+                r"C:\:stream\custom\mysh.exe", comspec=r"C:\custom\mysh.exe"
+            )
+        )
+        self.assertTrue(
+            sut.shellcheck_invocation.is_cmd_invoked_executable(
+                r"C:\.\custom\mysh.exe", comspec=r"C:\custom\mysh.exe"
             )
         )
         self.assertFalse(
@@ -456,7 +461,7 @@ class ShellcheckArgvHardeningTests(unittest.TestCase):
             (cwd_dir / "shellcheck.CMD").write_text("", encoding="utf-8", newline="\n")
             real_shim = bin_dir / "shellcheck.CMD"
             real_shim.write_text("", encoding="utf-8", newline="\n")
-            path_env = os.pathsep.join(["", ".", str(bin_dir)])
+            path_env = os.pathsep.join(["", ".", ".\\", "./", r"sub\..", str(bin_dir)])
             pathext = os.pathsep.join([".EXE", "", ".CMD"])
             prev_cwd = os.getcwd()
             os.chdir(cwd_dir)

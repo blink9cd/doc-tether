@@ -29,6 +29,11 @@ import stdio_utf8  # noqa: E402 - import follows the sys.path bootstrap above
 # caller's environment (CI tokens, cloud credentials, SSH variables) are not leaked.
 HELP_ENV_ALLOWLIST: tuple[str, ...] = (
     "PATH",
+    "PATHEXT",
+    "HOME",
+    "USERPROFILE",
+    "HOMEDRIVE",
+    "HOMEPATH",
     "LANG",
     "LC_ALL",
     "SystemRoot",

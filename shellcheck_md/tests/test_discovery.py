@@ -72,6 +72,12 @@ class DiscoverMarkdownFilesTests(unittest.TestCase):
             found = sut.discover_markdown_files(root, "**/*.md", [])
             self.assertEqual([p.name for p in found], ["keep.md"])
 
+    def test_rejects_windows_drive_relative_glob(self) -> None:
+        """Drive-relative Windows glob patterns like C:*.md must raise ConfigError."""
+        with tempfile.TemporaryDirectory() as directory:
+            with self.assertRaises(sut.ConfigError):
+                sut.discover_markdown_files(Path(directory), "C:*.md", ())
+
     @unittest.skipIf(sys.platform == "win32", "POSIX symlinks")
     def test_skips_symlinked_markdown_escaping_root(self) -> None:
         """Symlinked Markdown files escaping --root must not be discovered."""
@@ -163,8 +169,8 @@ class TestConfigExcludes(unittest.TestCase):
             with self.assertRaises(sut.ConfigError):
                 sut.read_config_excludes(base, stop=base)
 
-    def test_unresolvable_path_and_sticky_world_writable_boundary(self) -> None:
-        """NUL/unresolvable paths raise ConfigError; walk stops before sticky dirs."""
+    def test_unresolvable_path_and_world_writable_boundary(self) -> None:
+        """NUL/unresolvable paths raise ConfigError; walk stops before world-writable dirs."""
         with self.assertRaises(sut.ConfigError):
             sut.read_config_excludes(Path("bad\x00dir"))
         with tempfile.TemporaryDirectory() as tmp:
@@ -178,7 +184,7 @@ class TestConfigExcludes(unittest.TestCase):
             sub.mkdir()
             with mock.patch.object(
                 sut.markdown_selection,
-                "_is_sticky_world_writable",
+                "_is_world_writable",
                 side_effect=lambda d: d == base,
             ):
                 self.assertEqual(sut.read_config_excludes(sub), ())

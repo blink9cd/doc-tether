@@ -19,7 +19,8 @@ third-party packages.
 **Security: it executes the code it checks only when you pass `--run-help`.**
 Its checks read source with the AST. `--run-help` adds one step that runs
 `<python> <tool> --help` for each discovered CLI, with the tool's folder as the working
-directory, a scrubbed environment allowlist, and a memory bound, to read the live
+directory, a scrubbed environment allowlist, and a memory bound (enforced on macOS and
+Linux; Windows enforces timeout and output-size bounds only), to read the live
 defaults; that executes the tool's module-level code and whatever its `--help` path runs.
 A `pyproject.toml` in the scanned tree cannot turn execution on by itself: `run_help =
 true` is validated as a boolean but requires the explicit `--run-help` flag on the
@@ -241,11 +242,14 @@ and `--exclude` holds an empty list, so `--help` prints no `(default: ...)` for 
 them. A caller of `build_parser()` reads a flag left out as `None`; test it for truth,
 not for `is False`.
 
-### Config: `[tool.cli_doc_consistency]`
+### Config: `[tool.cli_doc_consistency]` / layered gate config
 
-cli_doc_consistency reads a `[tool.cli_doc_consistency]`
-table from the nearest `pyproject.toml` at or above `--path` (only that one: a
-nested project's pyproject replaces the root's table, it does not add to it). Its keys:
+cli_doc_consistency reads layered gate config across
+`config/gates/cli_doc_consistency.toml`, ancestor `pyproject.toml` files carrying
+`[tool.cli_doc_consistency]`, and `.gates.toml` files carrying `[cli_doc_consistency]`
+(merging `exclude` lists across layers and letting more-specific layers override switches,
+while rejecting global-only switches like `run_help` and `check_positionals` in nested
+`.gates.toml` files). Its keys:
 
 | Key | Type | Meaning |
 | --- | --- | --- |
@@ -262,8 +266,10 @@ strings, or a switch that is not a TOML boolean (a quoted `"true"` or a `1`) sto
 run with `ERROR:` on stderr and exit `2`, rather than running with the setting silently
 dropped.
 
-Because of the nearest-file rule above, a repository that wants a switch on everywhere
-sets it in the root `pyproject.toml` and repeats it in every nested project's.
+A repository can configure switches once at the repository root (in
+`config/gates/cli_doc_consistency.toml`, root `.gates.toml`, or root `pyproject.toml`)
+and place per-directory `exclude` entries in nested `.gates.toml` files without repeating
+root switches.
 
 ## Exit codes
 
@@ -330,8 +336,9 @@ help entry is cut at 4,096 characters however many continuation lines it has. In
 text report every string the scanned tree controls (file names, option literals, the
 messages that quote them) has terminal control characters spelled as escapes (`\x1b`,
 `\x0a`), so a name cannot repaint the terminal or print a line of its own, such as a
-forged verdict. The `--json` report escapes them by being JSON. The child's output under
-`--run-help` is bounded in time (30 seconds) but not in size.
+forged verdict. The `--json` report escapes them by being JSON. The child under `--run-help` is bounded in
+time (30 seconds), stdout size (1 MiB, `HELP_MAX_OUTPUT_BYTES`), stderr tail (64 KiB,
+`BoundedStream.STDERR_TAIL_BYTES`), and memory (1 GiB on macOS and Linux).
 
 ## When nothing is examined: `NOTHING EXAMINED`
 
@@ -355,4 +362,4 @@ The verdict deliberately stays `PASS`. Every standing exclusion is intentional, 
 folder with no CLI is an ordinary subject of a whole-tree sweep, so failing on either
 would break it. The wording and the when-to-speak rule are not this
 tool's own: they come from the shared `nothing_examined` library, so every
-discovery-based gate says this identically. See `nothing_examined.md` for the rationale.
+discovery-based gate says this identically. See `../nothing_examined/nothing_examined.md` for the rationale.

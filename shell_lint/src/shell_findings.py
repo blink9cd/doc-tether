@@ -24,11 +24,12 @@ import re
 from dataclasses import dataclass
 
 
-# shellcheck gcc-format line: "path:line:col: severity: message [SCxxxx]".
+# Linear head matcher after parse_shellcheck_line strips the trailing " [SC<digits>]"
+# from the right, eliminating catastrophic backtracking over whitespace runs.
 # The non-greedy path group keeps Windows drive-letter paths (C:\...) intact.
-_GCC_RE = re.compile(
-    r"^(?P<path>.*?):(?P<line>\d+):(?P<column>\d+):\s+"
-    r"(?P<severity>\w+):\s+(?P<message>.*?)\s+\[(?P<code>SC\d+)\]\s*$"
+_GCC_HEAD_RE = re.compile(
+    r"^(?P<path>.*?):(?P<line>[0-9]{1,9}):(?P<column>[0-9]{1,9}):\s+"
+    r"(?P<severity>\w+):\s+(?P<message>.*)$"
 )
 
 
@@ -46,7 +47,24 @@ class Finding:
 
 def parse_shellcheck_line(line: str) -> Finding | None:
     """Parse one gcc-format shellcheck line into a Finding, or None if it is not one."""
-    match = _GCC_RE.match(line)
+    stripped = line.rstrip()
+    if not stripped.endswith("]"):
+        return None
+    bracket = stripped.rfind("[")
+    if bracket <= 0:
+        return None
+    code = stripped[bracket + 1 : -1]
+    if not (
+        code.startswith("SC")
+        and len(code) > 2
+        and code[2:].isascii()
+        and code[2:].isdigit()
+    ):
+        return None
+    prefix = stripped[:bracket]
+    if not prefix[-1].isspace():
+        return None
+    match = _GCC_HEAD_RE.match(prefix.rstrip())
     if match is None:
         return None
     return Finding(
@@ -54,6 +72,6 @@ def parse_shellcheck_line(line: str) -> Finding | None:
         line=int(match["line"]),
         column=int(match["column"]),
         severity=match["severity"],
-        code=match["code"],
+        code=code,
         message=match["message"],
     )

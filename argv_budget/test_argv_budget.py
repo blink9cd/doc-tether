@@ -7,10 +7,12 @@ without a seam and 100% branch coverage needs no pragma.
 
 from __future__ import annotations
 
+import os
 import subprocess
 import sys
 import unittest
 from pathlib import Path
+from unittest import mock
 
 # The library under test sits beside this file; import it by location, not by the working
 # directory, so the test runs from any cwd.
@@ -50,7 +52,110 @@ class ArgvLimitForTest(unittest.TestCase):
     """Which ceiling binds is a property of what is launched, not of the platform."""
 
     def test_cmd_and_bat_shims_get_the_cmd_ceiling(self) -> None:
-        for name in ("C:/npm/markdownlint-cli2.CMD", "C:/npm/x.cmd", "C:/npm/x.BAT"):
+        for name in (
+            "C:/npm/markdownlint-cli2.CMD",
+            "C:/npm/x.cmd",
+            "C:/npm/x.BAT",
+            "sc.cmd.",
+            "sc.cmd ",
+            "sc.cmd::$DATA",
+            "sc.bat::$DATA",
+            "C:sc.cmd",
+            ".cmd",
+            ".bat",
+            r' "C:\tools\sc.cmd ." ',
+        ):
+            with self.subTest(name=name):
+                self.assertEqual(
+                    argv_budget.argv_limit_for(name), argv_budget.CMD_SHIM_ARGV_LIMIT
+                )
+
+    def test_custom_comspec_gets_the_cmd_ceiling(self) -> None:
+        custom = r"C:\custom\mysh.exe"
+        for name in (
+            r"C:\custom\mysh.exe",
+            r"\\?\C:\custom\mysh.exe",
+            r"\\.\C:\custom\mysh.exe",
+            r"C:\other\..\custom\mysh.exe",
+            r"C:\.\custom\mysh.exe",
+            r"C:\custom:stream\mysh.exe",
+            "mysh.exe",
+            "C:mysh.exe",
+        ):
+            with self.subTest(name=name):
+                self.assertEqual(
+                    argv_budget.argv_limit_for(name, comspec=custom),
+                    argv_budget.CMD_SHIM_ARGV_LIMIT,
+                )
+        self.assertEqual(
+            argv_budget.argv_limit_for(r"custom\mysh.exe", comspec="custom/mysh.exe"),
+            argv_budget.CMD_SHIM_ARGV_LIMIT,
+        )
+        self.assertEqual(
+            argv_budget.argv_limit_for(r"C:\other\mysh.exe", comspec=custom),
+            argv_budget.CREATE_PROCESS_ARGV_LIMIT,
+        )
+        self.assertEqual(
+            argv_budget.argv_limit_for("mysh.exe", comspec=""),
+            argv_budget.CREATE_PROCESS_ARGV_LIMIT,
+        )
+        self.assertEqual(
+            argv_budget.argv_limit_for("", comspec=custom),
+            argv_budget.CREATE_PROCESS_ARGV_LIMIT,
+        )
+        with mock.patch.dict(os.environ, {"COMSPEC": custom}):
+            self.assertEqual(
+                argv_budget.argv_limit_for("mysh.exe"),
+                argv_budget.CMD_SHIM_ARGV_LIMIT,
+            )
+
+    def test_unc_and_rooted_path_normalization(self) -> None:
+        """Extended UNC matches canonical UNC; rooted paths stay distinct from relative."""
+        unc = r"\\server\share\mysh.exe"
+        ext_unc = r"\\?\UNC\server\share\mysh.exe"
+        dev_unc = r"\\.\unc\server\share\mysh.exe"
+        self.assertEqual(argv_budget._normalized_path(unc), "//server/share/mysh.exe")
+        self.assertEqual(
+            argv_budget._normalized_path(ext_unc), "//server/share/mysh.exe"
+        )
+        self.assertEqual(
+            argv_budget._normalized_path(dev_unc), "//server/share/mysh.exe"
+        )
+        self.assertTrue(argv_budget.is_cmd_invoked(ext_unc, comspec=unc))
+        self.assertTrue(argv_budget.is_cmd_invoked(unc, comspec=ext_unc))
+        self.assertEqual(
+            argv_budget.argv_limit_for(ext_unc, comspec=unc),
+            argv_budget.CMD_SHIM_ARGV_LIMIT,
+        )
+        # Drive-less rooted path must not match relative path of the same segments.
+        self.assertEqual(
+            argv_budget._normalized_path(r"\custom\mysh.exe"), "/custom/mysh.exe"
+        )
+        self.assertEqual(
+            argv_budget._normalized_path(r"custom\mysh.exe"), "custom/mysh.exe"
+        )
+        self.assertFalse(
+            argv_budget.is_cmd_invoked(r"\custom\mysh.exe", comspec=r"custom\mysh.exe")
+        )
+        self.assertFalse(
+            argv_budget.is_cmd_invoked(r"custom\mysh.exe", comspec=r"\custom\mysh.exe")
+        )
+        self.assertTrue(
+            argv_budget.is_cmd_invoked(r"\custom\mysh.exe", comspec="/custom/mysh.exe")
+        )
+
+    def test_cmd_executables_get_the_cmd_ceiling(self) -> None:
+        for name in (
+            "cmd",
+            "CMD",
+            "cmd.exe",
+            r"C:\Windows\System32\cmd.exe",
+            "C:/Windows/System32/CMD.EXE",
+            "%COMSPEC%",
+            "%comspec%",
+            "cmd.exe.",
+            "cmd.exe::$DATA",
+        ):
             with self.subTest(name=name):
                 self.assertEqual(
                     argv_budget.argv_limit_for(name), argv_budget.CMD_SHIM_ARGV_LIMIT

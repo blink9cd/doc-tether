@@ -68,6 +68,15 @@ class HelpRendersNoUnsetDefaultTest(unittest.TestCase):
         self.assertIs(switches.run_help, False)
         self.assertIs(switches.check_positionals, False)
 
+    def test_help_escapes_lone_surrogate_on_strict_stream(self) -> None:
+        buf = io.BytesIO()
+        stream = io.TextIOWrapper(buf, encoding="utf-8")
+        with mock.patch.object(sys, "argv", ["bad\udc80prog"]):
+            mod.build_parser().print_help(stream)
+        stream.flush()
+        rendered = buf.getvalue().decode("utf-8")
+        self.assertIn(r"bad\udc80prog", rendered)
+
 
 class ReportTest(unittest.TestCase):
     def _results(self) -> dict[Path, list[mod.Finding]]:
@@ -235,6 +244,25 @@ class MainTest(unittest.TestCase):
         code, _o, err = self._run(["--path", "nope/x.py"])
         self.assertEqual(code, 2)
         self.assertIn("does not exist", err)
+
+    def test_path_and_doc_with_nul_or_oserror_exit_2(self) -> None:
+        code, _o, err = self._run(["--path", "bad\x00path.py"])
+        self.assertEqual(code, 2)
+        self.assertIn("ERROR:", err)
+        root = self._tool_dir(self._CLEAN_PY, self._CLEAN_MD)
+        code_doc, _o, err_doc = self._run(
+            ["--path", str(root / "tool.py"), "--doc", "bad\x00doc.md"]
+        )
+        self.assertEqual(code_doc, 2)
+        self.assertIn("ERROR:", err_doc)
+        for exc in (ValueError("embedded null byte"), OSError("stat failed")):
+            with (
+                self.subTest(exc=type(exc).__name__),
+                mock.patch.object(Path, "exists", side_effect=exc),
+            ):
+                code_exc, _o, err_exc = self._run(["--path", str(root / "tool.py")])
+            self.assertEqual(code_exc, 2)
+            self.assertIn("ERROR:", err_exc)
 
     def test_non_py_file(self) -> None:
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))

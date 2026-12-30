@@ -82,6 +82,39 @@ class NearestRcfileTests(_TreeCase):
         sub.mkdir()
         self.assertIsNone(sut.nearest_rcfile(sub))
 
+    def test_walk_stops_before_non_sticky_world_writable_ancestor(self) -> None:
+        """Non-sticky 0o777 ancestors stop both nearest_rcfile and read_config_excludes."""
+        self._write(".shellcheckrc", "disable=SC2034\n")
+        self._write("pyproject.toml", '[tool.shellcheck_md]\nexclude = ["vendor"]\n')
+        project = self.root / "project"
+        sub = project / "docs"
+        sub.mkdir(parents=True)
+        real_stat = os.stat
+
+        def fake_stat(
+            path: int | str | bytes | os.PathLike[str] | os.PathLike[bytes],
+            *,
+            dir_fd: int | None = None,
+            follow_symlinks: bool = True,
+        ) -> os.stat_result:
+            if path == self.root:
+                return os.stat_result((0o40777, 0, 0, 0, 0, 0, 0, 0, 0, 0))
+            if path == project:
+                return os.stat_result((0o40755, 0, 0, 0, 0, 0, 0, 0, 0, 0))
+            return real_stat(path, dir_fd=dir_fd, follow_symlinks=follow_symlinks)
+
+        with (
+            mock.patch.object(sut.markdown_selection.os, "name", "posix"),
+            mock.patch.object(sut.markdown_selection.os, "stat", side_effect=fake_stat),
+        ):
+            self.assertIsNone(sut.nearest_rcfile(sub))
+            self.assertEqual(sut.read_config_excludes(sub), ())
+            self.assertIsNone(sut.nearest_rcfile(self.root))
+            self.assertEqual(sut.read_config_excludes(self.root), ())
+
+        with mock.patch.object(sut.markdown_selection.os, "name", "nt"):
+            self.assertFalse(sut.markdown_selection._is_world_writable(self.root))
+
 
 class BuildArgsTests(unittest.TestCase):
     def test_the_argv_carries_no_rcfile_flag(self) -> None:
@@ -189,6 +222,17 @@ class SymlinkedRcfileTests(_TreeCase):
         code, err = self._main()
         self.assertEqual(code, 2)
         self.assertIn(f"refusing a symlinked ShellCheck rc file: {self.link}", err)
+
+    def test_a_dangling_symlinked_rc_file_is_returned_and_refused(self) -> None:
+        dangling_dir = self.root / "dangling"
+        dangling_dir.mkdir()
+        dangling = dangling_dir / ".shellcheckrc"
+        dangling.symlink_to(self.root / "does_not_exist")
+        self.assertEqual(_REAL_NEAREST(dangling_dir, stop=self.root), dangling)
+        self.md = self._write("dangling/doc.md", _BLOCK)
+        code, err = self._main()
+        self.assertEqual(code, 2)
+        self.assertIn(f"refusing a symlinked ShellCheck rc file: {dangling}", err)
 
     def test_the_refusal_is_a_scratch_write_error(self) -> None:
         with (

@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Aggregator for shell_lint's grouped suites -- bare-runnable, 100% branch.
+"""Aggregator for shell_lint's grouped suites (bare-runnable, 100% branch).
 
 This file holds no tests of its own beyond its guards. The real suites live in the sibling
 ``tests/`` directory, grouped by concern, because the suite outgrew the file-length bar and
-the standing rule is to DECOMPOSE it rather than compress it -- squeezing a suite to fit a line
+the standing rule is to decompose it rather than compress it: squeezing a suite to fit a line
 cap trades reviewability for a mechanical measurement, which is the opposite of what the cap is
 for. This file is the ``test_<folder>.py`` aggregator for those grouped suites.
 
@@ -22,19 +22,19 @@ _HERE = Path(__file__).resolve().parent
 _SUITE_DIR = _HERE / "tests"
 sys.path.insert(0, str(_HERE))
 
-# What each grouped file must yield, floored SEPARATELY rather than as one combined total.
-# The guard exists because an empty or half-failed discovery is otherwise a PASSING run:
+# What each grouped file must yield, floored separately rather than as one combined total.
+# The guard exists because an empty or half-failed discovery is otherwise a passing run:
 # "no tests ran" and "every test passed" are the same exit code, and nothing else in the
-# gate distinguishes them. One combined floor decays by growth, though -- once the suite
+# gate distinguishes them. One combined floor decays by growth, though: once the suite
 # exceeds it by more than the smallest file holds, that file can be lost whole while the
 # total still clears the floor, and the guard goes on passing while gating nothing. A
 # per-file floor closes that by construction, and the key-set comparison below means a file
-# added later arrives unfloored LOUDLY instead of being absorbed into a combined number.
+# added later arrives unfloored loudly instead of being absorbed into a combined number.
 #
 # Restated, not derived: a floor computed from discovery would compare discovery against
 # itself and pass for an empty suite, which is the defect this guard exists to catch.
 _MIN_TESTS_BY_FILE: dict[str, int] = {
-    "test_argv_budget_wiring.py": 14,
+    "test_call_per_file.py": 18,
     "test_cli.py": 20,
     "test_discovery.py": 19,
     "test_lint_run.py": 10,
@@ -42,15 +42,15 @@ _MIN_TESTS_BY_FILE: dict[str, int] = {
     "test_sourced_checks.py": 53,
     "test_sourced_scan.py": 11,
 }
-# This module's OWN tests: the guards below, which are the only reason the file exists.
+# This module's own tests: the guards below, which are the only reason the file exists.
 # Kept apart from the grouped floors rather than summed into one total. A combined number
 # carries the grouped suites' growth as slack, and these guards are small enough to vanish
-# inside it -- two added grouped tests would buy the silent deletion of both. Counted
+# inside it: two added grouped tests would buy the silent deletion of both. Counted
 # apart, no amount of grouped growth pays for a deleted guard.
 #
 # Restated, not counted off the class below: a count taken from that class falls by one
 # when a guard is deleted, so it would pass for exactly the deletion it exists to catch.
-# Exact rather than a floor, for the same reason the total was dropped -- under ``>=`` an
+# Exact rather than a floor, for the same reason the total was dropped: under ``>=`` an
 # added guard becomes room a later deletion can hide in.
 _OWN_GUARD_TESTS = 2
 
@@ -69,8 +69,8 @@ def _grouped_suite() -> unittest.TestSuite:
 def _tests_by_module(suite: unittest.TestSuite) -> dict[str, int]:
     """Flatten a (possibly nested) suite into a per-file test count.
 
-    ``discover`` returns a suite of suites -- one layer per directory or module it walked
-    -- so this recurses rather than assuming a fixed depth, and keeps working if that
+    ``discover`` returns a suite of suites (one layer per directory or module it walked),
+    so this recurses rather than assuming a fixed depth, and keeps working if that
     internal shape ever changes. Each leaf's ``__module__`` becomes a ``<name>.py`` key,
     matching ``_MIN_TESTS_BY_FILE``.
     """
@@ -86,10 +86,10 @@ def _tests_by_module(suite: unittest.TestSuite) -> dict[str, int]:
 
 
 class GroupedSuiteDiscoveryTest(unittest.TestCase):
-    """Fail loudly when a grouped suite is lost -- per file, and through the real load."""
+    """Fail loudly when a grouped suite is lost, per file and through the real load."""
 
     def test_module_load_includes_the_grouped_suites(self) -> None:
-        """Guards the ``load_tests`` WIRING, which a discovery-based check cannot see.
+        """Guards the ``load_tests`` wiring, which a discovery-based check cannot see.
 
         A guard calling ``_grouped_suite()`` directly shares its subject's failure mode:
         deleting or renaming ``load_tests`` stops every grouped suite running in the real
@@ -97,10 +97,10 @@ class GroupedSuiteDiscoveryTest(unittest.TestCase):
         green. ``loadTestsFromModule`` is what a bare run and a coverage runner actually use,
         and it honors the ``load_tests`` protocol, so this depends on that wiring.
 
-        The two populations are counted APART, never summed: a single total carries the
+        The two populations are counted apart, never summed: a single total carries the
         grouped suites' growth as slack, and a deleted guard here disappears into it.
-        ``__name__`` is what separates them, and it holds under both invocations --
-        ``__main__`` when run bare, the module name under the gate -- because a class
+        ``__name__`` is what separates them, and it holds under both invocations
+        (``__main__`` when run bare, the module name under the gate) because a class
         takes its ``__module__`` from the module that defines it.
         """
         loaded = _tests_by_module(
@@ -111,7 +111,7 @@ class GroupedSuiteDiscoveryTest(unittest.TestCase):
             own_found,
             _OWN_GUARD_TESTS,
             f"this module contributed {own_found} of its own tests, expected exactly "
-            f"{_OWN_GUARD_TESTS} -- a guard above may have been deleted, or a new one "
+            f"{_OWN_GUARD_TESTS}: a guard above may have been deleted, or a new one "
             f"added without raising _OWN_GUARD_TESTS",
         )
         # Derived from the per-file floors rather than restated as a second total: that

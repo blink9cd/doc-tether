@@ -110,8 +110,11 @@ from clidoc_model import (  # noqa: E402,F401 - E402 follows the bootstrap; F401
 # Scope: the config read, the discovery walk, and the follow into other modules.
 from clidoc_targets import (  # noqa: E402 - import follows the sys.path bootstrap above
     _PY_SUFFIX,
+    _is_safe_walk_file,
     _read_source,
     _read_text,
+    _read_walk_source,
+    _safe_resolve,
     ConfigError,
     ConfigSwitches,
     FactsCache,
@@ -252,7 +255,7 @@ def build_parser() -> argparse.ArgumentParser:
     ``(default: False)``: the formatter hides an unset default, and a flag left out reads
     as unset. The callers below coerce each one with ``bool``.
     """
-    parser = argparse.ArgumentParser(
+    parser = stdio_utf8.EscapingArgumentParser(
         description="Catch doc-vs-code drift in Python argparse CLI tools.",
         formatter_class=help_formatter.UnsetHidingFormatter,
         epilog=(
@@ -271,8 +274,10 @@ def build_parser() -> argparse.ArgumentParser:
             "documented defaults (a pyproject.toml cannot enable execution without the "
             "explicit flag). "
             "--check-positionals / check_positionals adds Check D (no positional CLI "
-            "arguments). The nearest pyproject.toml at or above --path supplies "
-            "[tool.cli_doc_consistency], whose exclude is unioned with any --exclude. "
+            "arguments). Layered gate config (config/gates/cli_doc_consistency.toml, "
+            "ancestor pyproject.toml [tool.cli_doc_consistency], and .gates.toml "
+            "[cli_doc_consistency]) supplies standing excludes (unioned with any "
+            "--exclude) and switches. "
             "Exit codes: 0 = clean, 1 = a "
             "gating finding, 2 = could not run (bad --path or --doc, or malformed "
             "config)."
@@ -345,19 +350,28 @@ def _analyze_targets(
     scan_root: Path | None = None,
     allow_missing_doc: bool = False,
 ) -> dict[Path, list[Finding]]:
-    """Read, parse, and analyze each discovered CLI file against its doc.
-
-    The doc is *doc* when given (``main`` allows it only for a single-file ``--path``),
-    else the sibling ``<name>.md``, else (for a directory scan under *scan_root*) the
-    nearest ``README.md`` up to *scan_root*.
-    """
+    """Read, parse, and analyze each discovered CLI file against its doc."""
     results: dict[Path, list[Finding]] = {}
     cache: FactsCache = {}  # one facts cache for the run, as discovery keeps per walk
+    root: Path | None = None
+    if doc is None and scan_root is not None:
+        if (root := _safe_resolve(scan_root)) is None:
+            raise TargetError(f"cannot resolve {scan_root}")
+    read_py = (
+        (lambda p: _read_walk_source(p, root)) if root is not None else _read_source
+    )
     for py_path in targets:
-        tree = parse_source(py_path, _read_source)
-        is_parser = parser_predicate(py_path, _read_source, tree=tree, cache=cache)
+        tree = parse_source(py_path, read_py)
+        is_parser = parser_predicate(
+            py_path, read_py, tree=tree, cache=cache, walk_root=root
+        )
         md_path = _resolve_doc_path(py_path, explicit_doc=doc, scan_root=scan_root)
-        md_text = _read_doc(md_path) if md_path.is_file() else None
+        safe_md = _is_safe_walk_file(md_path, root) if root is not None else None
+        md_text = (
+            _read_doc(safe_md[0], expected_id=(safe_md[1], safe_md[2]))
+            if safe_md is not None
+            else (_read_doc(md_path) if root is None and md_path.is_file() else None)
+        )
         results[py_path] = analyze_file(
             py_path,
             md_path,
@@ -369,15 +383,15 @@ def _analyze_targets(
             run_help=switches.run_help,
             check_positionals=switches.check_positionals,
             is_parser=is_parser,
-            followed=followed_trees(py_path, _read_source, cache=cache),
+            followed=followed_trees(py_path, read_py, cache=cache, walk_root=root),
         )
     return results
 
 
-def _read_doc(md_path: Path) -> str:
+def _read_doc(md_path: Path, *, expected_id: tuple[int, int] | None = None) -> str:
     """The doc's text; an unreadable or non-UTF-8 doc is a :class:`TargetError` (exit 2)."""
     try:
-        return _read_text(md_path)
+        return _read_text(md_path, expected_id=expected_id)
     except UnicodeDecodeError as exc:
         raise TargetError(f"cannot decode {md_path} as UTF-8: {exc}") from exc
     except OSError as exc:
@@ -385,11 +399,7 @@ def _read_doc(md_path: Path) -> str:
 
 
 def _discover(path: Path, excludes: Sequence[Path]) -> tuple[list[Path], int]:
-    """The CLI files under *path*, and how many the excludes hid when none remain.
-
-    A run that examined nothing must not read as verified-clean, so the hidden count
-    re-runs discovery unfiltered (see nothing_examined). Raises :class:`TargetError`.
-    """
+    """The CLI files under *path*, and how many the excludes hid when none remain."""
     targets = discover_cli_files(path, excludes, read_text=_read_source)
     hidden = nothing_examined.hidden_count(
         len(targets),
@@ -400,26 +410,31 @@ def _discover(path: Path, excludes: Sequence[Path]) -> tuple[list[Path], int]:
 
 def _usage_error(path: Path, doc: str | None) -> str | None:
     """Why *path* / *doc* cannot be checked as given, or None when they can."""
-    if not path.exists():
-        return f"--path does not exist: {path}"
-    if not path.is_dir() and not path.is_file():
-        return f"--path is not a regular file or directory: {path}"
-    if path.is_file() and path.suffix != _PY_SUFFIX:
-        return f"--path is not a Python file: {path}"
-    if doc is None:
-        return None
-    if not path.is_file():
-        return f"--doc needs --path to name a single CLI file, not a directory: {path}"
-    if not Path(doc).is_file():
-        return f"--doc does not exist: {doc}"
+    try:
+        if not path.exists():
+            return f"--path does not exist: {path}"
+        if not path.is_dir() and not path.is_file():
+            return f"--path is not a regular file or directory: {path}"
+        if path.is_file() and path.suffix != _PY_SUFFIX:
+            return f"--path is not a Python file: {path}"
+        if doc is None:
+            return None
+        if not path.is_file():
+            return (
+                f"--doc needs --path to name a single CLI file, not a directory: {path}"
+            )
+        if not Path(doc).is_file():
+            return f"--doc does not exist: {doc}"
+    except (OSError, ValueError) as exc:
+        return f"invalid path: {exc}"
     return None
 
 
 def _effective_switches(args: argparse.Namespace, path: Path) -> ConfigSwitches:
-    """Resolve effective opt-ins from *args* and the nearest pyproject above *path*.
+    """Resolve effective opt-ins from *args* and layered gate configs above *path*.
 
     ``run_help`` requires an explicit ``--run-help`` flag so a scanned tree's
-    ``pyproject.toml`` cannot trigger code execution on its own. ``config.run_help`` is
+    gate config cannot trigger code execution on its own. ``config.run_help`` is
     still read and validated as a boolean by :func:`read_config_switches`.
     """
     config = read_config_switches(path)
@@ -436,8 +451,7 @@ def _print_error(message: str) -> None:
 
 def main(argv: list[str] | None = None) -> int:
     """Discover CLI files, run the checks, report; return 0/1/2."""
-    # Piped stdout inherits the locale code page (cp1252 on Windows), which cannot
-    # encode a non-ASCII discovered path; force UTF-8 before anything is written.
+    # Force UTF-8 on piped streams before anything is written.
     stdio_utf8.force_utf8_streams(sys.stdout, sys.stderr)
     parser = build_parser()
     args = parser.parse_args(argv)

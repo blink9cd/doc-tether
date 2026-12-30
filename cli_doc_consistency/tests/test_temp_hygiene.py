@@ -9,11 +9,14 @@ folder, and requires the folder to be empty again when the child exits.
 from __future__ import annotations
 
 import os
-import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent.parent / "bounded_run"))
+
+import bounded_run  # noqa: E402 - import follows the sys.path bootstrap above
 
 _SUITE_DIR = Path(__file__).resolve().parent
 #: Seconds the child may take to run the grouped suites on a loaded machine.
@@ -49,21 +52,13 @@ class SuitesLeaveNoTempTreesTest(unittest.TestCase):
 
     def test_the_grouped_suites_leave_their_temp_dir_empty(self) -> None:
         temp = self.enterContext(tempfile.TemporaryDirectory())
-        # The child's output goes to an anonymous file, not a pipe: a timeout cannot
-        # bound a pipe a surviving grandchild still holds open, and a file has no
-        # reader to block, so RL005's hazard is absent here.
-        with tempfile.TemporaryFile() as log:
-            done = subprocess.run(  # reliability: ignore[RL005] stdout is a file, not a pipe
-                [sys.executable, "-m", "unittest", "-q", *_sibling_suites()],
-                cwd=_SUITE_DIR,
-                env=_child_env(temp),
-                stdout=log,
-                stderr=subprocess.STDOUT,
-                check=False,
-                timeout=_CHILD_TIMEOUT_SECONDS,
-            )
-            log.seek(0)
-            output = log.read().decode("utf-8", "replace")
+        done = bounded_run.run_bounded(
+            [sys.executable, "-m", "unittest", "-q", *_sibling_suites()],
+            cwd=_SUITE_DIR,
+            env=_child_env(temp),
+            timeout=_CHILD_TIMEOUT_SECONDS,
+        )
+        output = done.stdout + done.stderr
         self.assertEqual(done.returncode, 0, output)
         self.assertEqual(sorted(os.listdir(temp)), [])
 

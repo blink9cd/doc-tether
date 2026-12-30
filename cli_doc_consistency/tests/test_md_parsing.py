@@ -60,6 +60,24 @@ class HelpRenderParseTest(unittest.TestCase):
         entries = list(mod._iter_help_entries(["  --a A  help", "unindented"]))
         self.assertEqual(entries, ["--a A  help"])
 
+    def test_parse_help_defaults_described_group(self) -> None:
+        help_text = textwrap.dedent(
+            """\
+            usage: t.py [-h] [--src S]
+
+            Input:
+              Controls where input files are read from.
+
+              --src S               input path (default: data)
+              --limit N             max items
+                                    to process (default: 10)
+
+              --epilog-fake X       not an option (default: 99)
+            """
+        )
+        defaults = mod.parse_help_defaults(help_text, group_titles=("Input",))
+        self.assertEqual(defaults, {"--src": "data", "--limit": "10"})
+
 
 class MdTableParseTest(unittest.TestCase):
     def test_split_row_escaped_pipe(self) -> None:
@@ -210,6 +228,13 @@ class SectionAndExitCodesTest(unittest.TestCase):
 
     def test_parse_md_exit_codes_no_section(self) -> None:
         self.assertIsNone(mod.parse_md_exit_codes("Exit `0` in prose, no section.\n"))
+
+    def test_parse_md_exit_codes_overlong_and_out_of_range_digits(self) -> None:
+        # >4,300-digit tokens must not trigger CPython's int_max_str_digits ValueError.
+        zeros = "0" * 4301
+        nines = "9" * 4301
+        md = f"## Exit codes\n- `{zeros}` zero\n- `{nines}` huge\n- `256` high\n- `2` ok\n"
+        self.assertEqual(mod.parse_md_exit_codes(md), {0, 2})
 
 
 class AstExitCodesTest(unittest.TestCase):

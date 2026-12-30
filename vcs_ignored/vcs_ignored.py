@@ -51,20 +51,23 @@ than descending it. Reads only; writes nothing.
 from __future__ import annotations
 
 import os
+import posixpath
 import shutil
 import subprocess
 import sys
-from collections.abc import Callable
-from pathlib import Path
+from collections.abc import Callable, Mapping
+from pathlib import Path, PureWindowsPath
 from typing import Final
 
 # bounded_run is the shared bounded-capture run seam in a sibling per-tool folder;
 # resolve it from this file's own location so the module stays location-independent
 # (location-independent). A capturing subprocess.run with a timeout does NOT bound a
 # child that spawns its own children -- the kill reaches only the direct child.
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "atomic_write"))
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "bounded_run"))
 
-import bounded_run  # noqa: E402 - import follows the sys.path bootstrap above
+import atomic_write  # noqa: E402 - import follows the sys.path bootstrap above
+import bounded_run  # noqa: E402 - same bootstrap
 
 #: Wall-clock bound on one git call. Both invocations are near-instant even on a large
 #: repository (neither reads the object store), so this is a wedge-detector, not a
@@ -91,19 +94,30 @@ _GIT_SAFE_FLAGS: Final = (
     "core.useBuiltinFSMonitor=false",
 )
 
-#: Environment variables stripped before invoking git so ambient repository or
-#: executable overrides cannot redirect queries or hijack subcommands.
-_STRIPPED_GIT_ENV: Final = frozenset(
+#: Full set of git repository-local and executable-override environment variables
+#: stripped before invoking git so ambient settings cannot redirect queries or hijack
+#: subcommands.
+GIT_LOCAL_VARIABLES: Final = frozenset(
     {
-        "GIT_DIR",
-        "GIT_WORK_TREE",
-        "GIT_COMMON_DIR",
-        "GIT_INDEX_FILE",
-        "GIT_OBJECT_DIRECTORY",
         "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_COMMON_DIR",
+        "GIT_CONFIG",
+        "GIT_CONFIG_COUNT",
+        "GIT_CONFIG_PARAMETERS",
+        "GIT_DIR",
         "GIT_EXEC_PATH",
+        "GIT_GRAFT_FILE",
+        "GIT_IMPLICIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        "GIT_NO_REPLACE_OBJECTS",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_PREFIX",
+        "GIT_REPLACE_REF_BASE",
+        "GIT_SHALLOW_FILE",
+        "GIT_WORK_TREE",
     }
 )
+_STRIPPED_GIT_ENV: Final = GIT_LOCAL_VARIABLES
 
 #: The enumeration. Each flag is load-bearing; see the module docstring. A tuple, not a
 #: list: a module-level constant nothing mutates says so in its type.
@@ -117,27 +131,57 @@ _LS_FILES_ARGS = (
 )
 
 
+def _safe_resolve(path: Path) -> Path | None:
+    """Resolve *path*, returning None on symlink loops, OS errors, or invalid paths."""
+    try:
+        return path.resolve()
+    except (OSError, RuntimeError, ValueError):
+        return None
+
+
+#: Default Windows PATHEXT fallback when the environment omits PATHEXT.
+_DEFAULT_PATHEXT: Final = ".COM;.EXE;.BAT;.CMD"
+#: Windows PATH/PATHEXT separator (used even when simulating win32 on POSIX).
+_WIN_PATHSEP: Final = ";"
+
+
 def _resolve_git_bin() -> str | None:
-    """Resolve ``git`` on ``PATH``, excluding implicit ``cwd`` hits on Windows."""
-    hit = shutil.which("git")
-    if hit is None or sys.platform != "win32":
-        return hit
-    cwd = Path.cwd().resolve()
-    if Path(hit).resolve().parent == cwd:
-        path_entries = os.environ.get("PATH", "").split(os.pathsep)
-        if not any(entry and Path(entry).resolve() == cwd for entry in path_entries):
-            return None
-    return hit
+    """Resolve ``git`` on ``PATH``, walking only absolute ``PATH`` entries on Windows."""
+    if sys.platform != "win32":
+        return shutil.which("git")
+    exts = [
+        ext
+        for ext in os.environ.get("PATHEXT", _DEFAULT_PATHEXT).split(_WIN_PATHSEP)
+        if ext
+    ]
+    candidates = [f"git{ext}" for ext in exts]
+    for raw_entry in os.environ.get("PATH", "").split(_WIN_PATHSEP):
+        entry = raw_entry.strip().strip('"')
+        is_abs = PureWindowsPath(entry).is_absolute() or (
+            os.name != "nt" and posixpath.isabs(entry)
+        )
+        if not entry or not is_abs:
+            continue
+        for candidate in candidates:
+            full = os.path.join(entry, candidate)
+            if os.path.isfile(full):
+                return full
+    return None
 
 
-def _sanitized_git_env() -> dict[str, str]:
-    """Copy ``os.environ`` without git repository-redirection or exec-path overrides."""
-    return {
-        key: value for key, value in os.environ.items() if key not in _STRIPPED_GIT_ENV
-    }
+def sanitized_git_env(base: Mapping[str, str] | None = None) -> dict[str, str]:
+    """Return a copy of *base* (default ``os.environ``) with ``GIT_LOCAL_VARIABLES`` stripped."""
+    source = os.environ if base is None else base
+    return {k: v for k, v in source.items() if k.upper() not in GIT_LOCAL_VARIABLES}
 
 
-def run_git(args: list[str], cwd: Path, timeout: float) -> tuple[int, bytes]:
+def run_git(
+    args: list[str],
+    cwd: Path,
+    timeout: float,
+    *,
+    env: Mapping[str, str] | None = None,
+) -> tuple[int, bytes]:
     """Run ``git <args>`` in *cwd*; return (returncode, stdout bytes).
 
     The default seam :func:`ignored_entries` uses, public so a caller wrapping the seam
@@ -155,12 +199,13 @@ def run_git(args: list[str], cwd: Path, timeout: float) -> tuple[int, bytes]:
     git_bin = _resolve_git_bin()
     if git_bin is None:
         return GIT_ABSENT_CODE, b""
+    effective_env = sanitized_git_env() if env is None else dict(env)
     try:
         proc = bounded_run.run_bounded_bytes(
             [git_bin, *_GIT_SAFE_FLAGS, *args],
             timeout=timeout,
             cwd=cwd,
-            env=_sanitized_git_env(),
+            env=effective_env,
         )
     # Each handler carries its own exclusion rather than the function carrying one: the
     # body above runs for real in every case that drives a real repository, so an edit
@@ -197,10 +242,20 @@ def _safe_ignored_path(top_resolved: Path, raw_entry: bytes) -> Path | None:
     # target, so an ignored link `latest -> pkg` would come back as tracked `pkg/` and
     # every caller would prune shipping source: a false clean. Dropped, the link is only
     # not pruned, which costs noise at worst (vcs_ignored.md, "Ignored symlinks").
-    if candidate.is_symlink():
+    try:
+        info = candidate.lstat()
+    except FileNotFoundError:
+        info = None
+    except (OSError, ValueError):
         return None
-    resolved = candidate.resolve()
-    if resolved != top_resolved and top_resolved not in resolved.parents:
+    if info is not None and atomic_write.is_link_like(
+        info.st_mode, getattr(info, "st_file_attributes", 0)
+    ):
+        return None
+    resolved = _safe_resolve(candidate)
+    if resolved is None or (
+        resolved != top_resolved and top_resolved not in resolved.parents
+    ):
         return None
     return resolved
 
@@ -217,7 +272,9 @@ def _enumerate(
     code, out = run_git([*_LS_FILES_ARGS], top, timeout)
     if code != 0:
         return None
-    top_resolved = top.resolve()
+    top_resolved = _safe_resolve(top)
+    if top_resolved is None:
+        return None
     # git terminates the stream with a trailing NUL, which splits into an empty tail;
     # the truth test drops it. A directory entry arrives with a trailing slash, which
     # pathlib normalizes away, so "junk/" and "junk" are the same Path.
@@ -253,14 +310,20 @@ def ignored_entries(
     *run_git* and *timeout* are the injected seam and its bound; callers use the
     defaults.
     """
-    start = target if target.is_dir() else target.parent
+    try:
+        is_dir = target.is_dir()
+    except (OSError, ValueError):
+        return ()
+    start = target if is_dir else target.parent
     top = _toplevel(start, run_git=run_git, timeout=timeout)
     if top is None:
         return ()
     entries = _enumerate(top, run_git=run_git, timeout=timeout)
     if entries is None:
         return ()
-    resolved = target.resolve()
+    resolved = _safe_resolve(target)
+    if resolved is None:
+        return ()
     ancestors = set(resolved.parents)
     for entry in entries:
         if entry == resolved or entry in ancestors:

@@ -58,11 +58,12 @@ anything, so it can fail a commit or a build.
   beside the blocks lifted from it, where ShellCheck finds it, so its `disable=` and other
   directives hold for the blocks in your docs as they do for your scripts, on any
   ShellCheck version. `SHELLCHECK_OPTS` applies too.
-- A `[tool.shellcheck_md]` table in your `pyproject.toml` can hold standing excludes, and
-  `--exclude` adds more for one run. Each Markdown file answers to the nearest
-  `pyproject.toml` that has the table, whether it was found under `--root` or named with
-  `--files`; one without the table is passed over, as ruff passes over one without
-  `[tool.ruff]`.
+- Standing excludes can live in layered gate config (`config/gates/<stage>.toml`,
+  ancestor `pyproject.toml` `[tool.shellcheck_md]`, and `.gates.toml` `[shellcheck_md]`),
+  and `--exclude` adds more for one run. Each Markdown file inherits excludes from those
+  layers whether it was found under `--root` or named with `--files`, except that when
+  `--root` targets a nested directory, strict-ancestor `.gates.toml` excludes covering
+  `--root` itself are dropped while `--files` still obeys them.
 - Findings print sorted by file, line, and column, and every line the tool prints is escaped
   first, so a control character or direction override in a file name, a message, or
   ShellCheck's output shows as `\x1b` or `\u202e` rather than acting on your terminal.
@@ -127,7 +128,7 @@ python doc-tether/shellcheck_md/shellcheck_md.py --root docs
 ```
 
 Exit codes: `0` clean, `1` ShellCheck reported findings, `2` the run could not be trusted: a
-`pyproject.toml` it could not read, a `--files` entry that is not a file, a Markdown file
+gate config it could not read, a `--files` entry that is not a file, a Markdown file
 that is not UTF-8 text, a temporary script it could not write, a `.shellcheckrc` that is a
 symbolic link, or a ShellCheck that could not be started, outlasted `--timeout-seconds`, or
 exited with a status that carries no verdict. When ShellCheck reports that it could not
@@ -242,8 +243,8 @@ repos:
 ```
 
 Add one more `- id: cli-doc-consistency` entry, with its own `args`, for each further CLI.
-Drop `--no-run-help` from an entry only to compare the doc's defaults with the live
-`--help`, which runs your code (see *Running your code* below).
+Replace `--no-run-help` with `--run-help` in an entry only to compare the doc's defaults
+with the live `--help`, which runs your code (see *Running your code* below).
 
 The hook's default arguments are `--path . --no-run-help`, which checks every CLI in the
 repository against the `<name>.md` beside it (`<dir>/<name>.py` against `<dir>/<name>.md`),
@@ -293,14 +294,12 @@ Checked 1 CLI file(s): 2 gating finding(s), 0 advisory.
 CLI_DOC_CONSISTENCY FINAL RESULT: FAIL
 ```
 
-A `[tool.cli_doc_consistency]` table in the nearest `pyproject.toml` at or above `--path` can
-hold standing `exclude` paths and turn on `check_positionals` (`run_help` is validated as a
-boolean but does not enable execution without `--run-help`). The nearest
-`pyproject.toml` is the one read whether or not it has the table, so a nested project's file
-without one leaves the check unconfigured there. shellcheck_md differs: it reads the nearest
-`pyproject.toml` that has its table. Exit codes: `0`
+Layered gate config (`config/gates/<stage>.toml`, ancestor `pyproject.toml`
+`[tool.cli_doc_consistency]`, and `.gates.toml` `[cli_doc_consistency]`) can hold standing
+`exclude` paths and turn on `check_positionals` (`run_help` is validated as a boolean but
+does not enable execution without `--run-help`). Exit codes: `0`
 clean, `1` a mismatch, `2` the run could not be trusted: a path that is not a Python CLI, a
-`--doc` with a directory `--path`, or a `pyproject.toml` it could not read. Every option is
+`--doc` with a directory `--path`, or a gate config it could not read. Every option is
 in [`cli_doc_consistency/cli_doc_consistency.md`](cli_doc_consistency/cli_doc_consistency.md),
 and [`cli_doc_consistency/samples/README.md`](cli_doc_consistency/samples/README.md) walks
 through a run on each doc shape.
@@ -309,8 +308,9 @@ through a run on each doc shape.
 
 By default the check only reads your source, through Python's `ast`, and executes nothing.
 `--run-help` adds one step: it runs `python <tool> --help` for each CLI it finds, from the
-tool's own folder, with a scrubbed environment allowlist and a memory bound, to read the
-real defaults and compare them with the ones the doc states. That executes the tool's
+tool's own folder, with a scrubbed environment allowlist and a memory bound (enforced on
+macOS and Linux; Windows enforces timeout and output-size bounds only), to read the real
+defaults and compare them with the ones the doc states. That executes the tool's
 module-level code and whatever its `--help` path runs. Without it, a doc that states
 defaults gets one note saying they were not checked.
 

@@ -258,3 +258,35 @@ class ReadOpsConfigTest(unittest.TestCase):
             path, data = pc.read_ops_config(root, "gate_tree")
             self.assertEqual(path, ops_file)
             self.assertEqual(data, {"mode": "fast"})
+
+    def test_drive_relative_path_rejected_in_read_path_lists(self) -> None:
+        root = Path("/proj").resolve()
+        sub = root / "sub"
+        legacy = {sub / "pyproject.toml": '[tool.widget_gate]\nexclude = ["C:foo"]\n'}
+        with self.assertRaises(pc.ConfigError):
+            pc.read_path_lists(
+                sub,
+                table="widget_gate",
+                keys=("exclude",),
+                stop=root,
+                is_file=legacy.__contains__,
+                read_text=legacy.__getitem__,
+            )
+
+    def test_strip_covering_excludes_false_preserves_ancestor_dot_gates(self) -> None:
+        root = Path("/proj").resolve()
+        parent = root / "parent"
+        child = parent / "child"
+        bodies = {
+            parent / ".gates.toml": '[widget_gate]\nexclude = ["child", "."]\n',
+        }
+        kept = pc.read_gate_path_lists(
+            "widget_gate",
+            child,
+            keys=("exclude",),
+            stop=root,
+            strip_covering_excludes=False,
+            is_file=bodies.__contains__,
+            read_text=bodies.__getitem__,
+        )
+        self.assertTrue({child, parent}.issubset(kept["exclude"]))

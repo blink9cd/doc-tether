@@ -14,6 +14,7 @@ import os
 import stat
 import sys
 import tempfile
+import types
 import unittest
 from collections.abc import Sequence
 from pathlib import Path
@@ -110,6 +111,54 @@ class UnreadableMarkdownTests(_TreeCase):
                 sut.read_shell_blocks([target], ("bash",))
         self.assertIn(str(target), str(caught.exception))
         self.assertIn("symbolic link", str(caught.exception))
+
+    def test_reparse_point_and_swapped_markdown_are_refused(self) -> None:
+        """Windows reparse points and lstat/fstat mismatches are refused."""
+        target = self.root / "real.md"
+        target.write_text("```bash\necho hi\n```\n", encoding="utf-8", newline="\n")
+        reparse = types.SimpleNamespace(
+            st_mode=stat.S_IFREG | 0o644,
+            st_dev=1,
+            st_ino=1,
+            st_file_attributes=0x400,
+        )
+        with mock.patch.object(os, "lstat", return_value=reparse):
+            with self.assertRaises(sut.UnreadableMarkdown) as caught:
+                sut.read_shell_blocks([target], ("bash",))
+        self.assertIn("reparse point", str(caught.exception))
+        real_lstat = os.lstat(target)
+        swapped = types.SimpleNamespace(
+            st_mode=stat.S_IFREG | 0o644,
+            st_dev=real_lstat.st_dev,
+            st_ino=real_lstat.st_ino + 1,
+        )
+        with mock.patch.object(os, "fstat", return_value=swapped):
+            with self.assertRaises(sut.UnreadableMarkdown) as caught:
+                sut.read_shell_blocks([target], ("bash",))
+        self.assertIn("changed between lstat and open", str(caught.exception))
+        fifo = types.SimpleNamespace(
+            st_mode=stat.S_IFIFO | 0o600,
+            st_dev=real_lstat.st_dev,
+            st_ino=real_lstat.st_ino,
+        )
+        with mock.patch.object(os, "fstat", return_value=fifo):
+            with self.assertRaises(sut.UnreadableMarkdown) as caught:
+                sut.read_shell_blocks([target], ("bash",))
+        self.assertIn("not a regular file", str(caught.exception))
+        zero_ino = types.SimpleNamespace(
+            st_mode=stat.S_IFREG | 0o644,
+            st_dev=1,
+            st_ino=0,
+            st_file_attributes=0,
+        )
+        with (
+            mock.patch.object(os, "O_NOFOLLOW", 0, create=True),
+            mock.patch.object(os, "lstat", return_value=zero_ino),
+            mock.patch.object(os, "fstat", return_value=zero_ino),
+        ):
+            with self.assertRaises(sut.UnreadableMarkdown) as caught:
+                sut.read_shell_blocks([target], ("bash",))
+        self.assertIn("cannot verify file identity", str(caught.exception))
 
 
 class GlobMatchedDirectoryTests(_TreeCase):

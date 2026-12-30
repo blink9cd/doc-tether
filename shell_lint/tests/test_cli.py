@@ -344,3 +344,58 @@ class UntrustedTextEscapingTests(unittest.TestCase):
         self.assertNotIn("\x1b", err)
         self.assertNotIn("\u202e", err)
         self.assertIn(f"missing_{self._SPELLED}.sh", err)
+
+    def test_main_escapes_newline_in_config_error(self) -> None:
+        with TemporaryDirectory() as tmp:
+            script = Path(tmp) / "ok.sh"
+            script.write_text("#!/bin/bash\necho ok\n", encoding="utf-8", newline="\n")
+            with mock.patch.object(
+                shell_lint,
+                "read_config_excludes",
+                side_effect=shell_lint.ConfigError("bad\nsecond"),
+            ):
+                code, _out, err = _run_main([script])
+        self.assertEqual(code, 2)
+        self.assertEqual(err.splitlines(), ["ERROR: bad\\x0asecond"])
+
+    def test_invalid_timeout_seconds_exits_2(self) -> None:
+        with TemporaryDirectory() as tmp:
+            script = Path(tmp) / "ok.sh"
+            script.write_text("#!/bin/bash\necho ok\n", encoding="utf-8", newline="\n")
+            for bad in ("0", "-1", "nan", "inf", "notanumber"):
+                with self.subTest(timeout=bad):
+                    err = io.StringIO()
+                    with (
+                        redirect_stdout(io.StringIO()),
+                        redirect_stderr(err),
+                        self.assertRaises(SystemExit) as ctx,
+                    ):
+                        shell_lint.main(
+                            ["--path", str(script), "--timeout-seconds", bad]
+                        )
+                    self.assertEqual(ctx.exception.code, 2)
+
+    def test_nul_shellcheck_and_permission_error_exit_2(self) -> None:
+        with TemporaryDirectory() as tmp:
+            script = Path(tmp) / "ok.sh"
+            script.write_text("#!/bin/bash\necho ok\n", encoding="utf-8", newline="\n")
+            out, err = io.StringIO(), io.StringIO()
+            with redirect_stdout(out), redirect_stderr(err):
+                code = shell_lint.main(
+                    ["--path", str(script), "--shellcheck", "bad\x00sc"]
+                )
+            self.assertEqual(code, 2)
+            self.assertIn("ERROR:", err.getvalue())
+            out2, err2 = io.StringIO(), io.StringIO()
+            with (
+                mock.patch.object(
+                    shell_lint,
+                    "_run_shellcheck",
+                    side_effect=PermissionError("access denied"),
+                ),
+                redirect_stdout(out2),
+                redirect_stderr(err2),
+            ):
+                code2 = shell_lint.main(["--path", str(script)])
+            self.assertEqual(code2, 2)
+            self.assertIn("ERROR:", err2.getvalue())

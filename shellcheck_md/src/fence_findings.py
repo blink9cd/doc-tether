@@ -74,7 +74,7 @@ _MAX_CLOSER_EXTRA_INDENT = 3
 # Linear head matcher after parse_shellcheck_line strips the trailing " [SC<digits>]"
 # from the right, eliminating catastrophic backtracking over whitespace runs.
 _GCC_HEAD_RE = re.compile(
-    r"^(?P<path>.*?):(?P<line>\d+):(?P<column>\d+):\s+"
+    r"^(?P<path>.*?):(?P<line>[0-9]{1,9}):(?P<column>[0-9]{1,9}):\s+"
     r"(?P<severity>\w+):\s+(?P<message>.*)$"
 )
 
@@ -355,7 +355,10 @@ def _findings_from_output(
     """
     findings: list[Finding] = []
     unmapped: list[str] = []
-    for line in output.splitlines():
+    normalized = output.replace("\r\n", "\n")
+    if normalized.endswith("\n"):
+        normalized = normalized[:-1]
+    for line in normalized.split("\n") if normalized else ():
         parsed = parse_shellcheck_line(line)
         if parsed is None:
             continue

@@ -172,3 +172,105 @@ class SelectNamedFilesTest(unittest.TestCase):
                 [keep_b, keep_a, keep_b, gone], [gone.parent], stop=root
             )
         self.assertEqual(selected, [keep_a, keep_b])
+
+    def test_root_boundary_drops_covering_ancestor_dot_gates_exclude(self) -> None:
+        """--root repo/sub drops strict-ancestor .gates.toml excludes covering sub."""
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp).resolve()
+            (repo / ".gates.toml").write_text(
+                '[shellcheck_md]\nexclude = ["sub", "sub/vendor", "outside_covered"]\n',
+                encoding="utf-8",
+                newline="",
+            )
+            sub = repo / "sub"
+            (sub / ".gates.toml").parent.mkdir(parents=True, exist_ok=True)
+            (sub / ".gates.toml").write_text(
+                '[shellcheck_md]\nexclude = ["local_skip"]\n',
+                encoding="utf-8",
+                newline="",
+            )
+            for rel in (
+                "sub/a.md",
+                "sub/deep/b.md",
+                "sub/vendor/c.md",
+                "sub/local_skip/d.md",
+            ):
+                target = repo / rel
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text(_DIRTY, encoding="utf-8", newline="")
+
+            # --root repo/sub drops the covering ancestor exclude "sub", keeps narrower
+            # "sub/vendor" and sub/.gates.toml's own "local_skip".
+            code_sub, out_sub, _err_sub = _run(["--root", str(sub)])
+            self.assertEqual(code_sub, 1)
+            self.assertIn("a.md:2:6:", out_sub)
+            self.assertIn("b.md:2:6:", out_sub)
+            self.assertNotIn("c.md", out_sub)
+            self.assertNotIn("d.md", out_sub)
+            self.assertIn(
+                "Checked 2 Markdown file(s): 2 shellcheck finding(s).", out_sub
+            )
+
+            # --root repo keeps repo/.gates.toml's exclude = ["sub"].
+            code_repo, out_repo, _err_repo = _run(["--root", str(repo)])
+            self.assertEqual(code_repo, 0)
+            self.assertIn("NOTHING EXAMINED", out_repo)
+
+            # --files repo/sub/a.md still obeys repo/.gates.toml's exclude = ["sub"].
+            code_files, out_files, _err_files = _run(["--files", str(sub / "a.md")])
+            self.assertEqual(code_files, 0)
+            self.assertIn("NOTHING EXAMINED", out_files)
+
+            # Direct boundary call with files outside boundary still applies normal config,
+            # including strict-ancestor covering excludes (strip_covering_excludes=False).
+            other = repo / "other"
+            other.mkdir(parents=True, exist_ok=True)
+            (other / ".gates.toml").write_text(
+                '[shellcheck_md]\nexclude = ["skip.md"]\n',
+                encoding="utf-8",
+                newline="",
+            )
+            outside = other / "e.md"
+            outside_skip = other / "skip.md"
+            outside_covered = repo / "outside_covered" / "x.md"
+            outside_covered.parent.mkdir(parents=True, exist_ok=True)
+            for path in (outside, outside_skip, outside_covered):
+                path.write_text("x\n", encoding="utf-8", newline="")
+            selected = sut.select_named_files(
+                [sub / "a.md", outside, outside_skip, outside_covered],
+                [],
+                stop=repo,
+                boundary=sub,
+            )
+            self.assertEqual(selected, [outside, sub / "a.md"])
+
+    def test_root_boundary_keeps_effective_root_at_repo_for_nested_subdirs(
+        self,
+    ) -> None:
+        """--root repo/sub keeps effective_root at repo for both sub/ and sub/deep/."""
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp).resolve()
+            (repo / ".git").mkdir()
+            (repo / ".gates.toml").write_text(
+                '[shellcheck_md]\nexclude = ["sub"]\n',
+                encoding="utf-8",
+                newline="",
+            )
+            sub = repo / "sub"
+            nested_gate = sub / "config" / "gates" / "shellcheck_md.toml"
+            nested_gate.parent.mkdir(parents=True, exist_ok=True)
+            nested_gate.write_text(
+                'exclude = ["a.md", "deep/b.md"]\n',
+                encoding="utf-8",
+                newline="",
+            )
+            for rel in ("sub/a.md", "sub/deep/b.md"):
+                target = repo / rel
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text(_DIRTY, encoding="utf-8", newline="")
+
+            code, out, _err = _run(["--root", str(sub)])
+            self.assertEqual(code, 1)
+            self.assertIn("a.md:2:6:", out)
+            self.assertIn("b.md:2:6:", out)
+            self.assertIn("Checked 2 Markdown file(s): 2 shellcheck finding(s).", out)

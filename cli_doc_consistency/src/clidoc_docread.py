@@ -23,8 +23,8 @@ to advisory. A parser here that guessed would turn Check B from a gate into a nu
 Entry point assumptions
 -----------------------
 Pure functions over already-read text: no filesystem reads, no subprocesses, no streams,
-no sibling libraries. Rendering the ``--help`` text is a subprocess and stays in the
-parent, where the suite pins it. Importing this module on its own needs no import order.
+no sibling libraries. Rendering the ``--help`` text is a subprocess and lives in
+``clidoc_render``. Importing this module on its own needs no import order.
 """
 
 from __future__ import annotations
@@ -126,21 +126,27 @@ def _options_block_start(lines: Sequence[str]) -> int | None:
 def _iter_help_entries(block: Sequence[str]) -> Iterator[str]:
     """Yield each option entry (option line + wrapped help joined) from a help block.
 
-    A new entry starts at a line indented by exactly two spaces (argparse's option
-    indent); more-indented lines continue the current entry, joined with two spaces so
-    the option column stays separable from help text that wrapped onto its own line.
-    The block ends at the first non-indented (blank or epilog) line. An entry is cut at
-    :data:`_MAX_HELP_ENTRY_CHARS`; its option column, which leads it, always survives.
+    A new entry starts at a two-space indent (argparse's option indent); more-indented
+    lines continue it, joined with two spaces so the option column stays separable from
+    wrapped help. Blank lines before the first option (after a group description) are
+    skipped; the block ends at a blank line after an option or any non-indented line.
+    Entries are cut at :data:`_MAX_HELP_ENTRY_CHARS`; the option column always survives.
     """
     parts: list[str] = []
-    size = 0
+    size, seen_option = 0, False
     for line in block:
+        if not line.strip():
+            if seen_option:
+                break
+            parts, size = [], 0
+            continue
         if not line.startswith(" "):
             break
         if re.match(r"^ {2}\S", line):
             if parts:
                 yield "  ".join(parts)[:_MAX_HELP_ENTRY_CHARS]
             parts, size = [line.strip()], len(line)
+            seen_option |= re.match(r"^ {2}-\S", line) is not None
         elif parts and size < _MAX_HELP_ENTRY_CHARS:
             parts.append(line.strip())
             size += len(line)
@@ -480,15 +486,15 @@ def _section_after_heading(md_text: str, heading_regex: str) -> str | None:
 
 
 def parse_md_exit_codes(md_text: str) -> set[int] | None:
-    """The exit codes an ``## Exit codes`` section documents, or None if no section.
+    """The exit codes an ``## Exit codes`` section documents, or None if absent.
 
-    Returning None (no dedicated section) means "not verifiable": Check B then
-    skips exit-code checking rather than guessing from scattered prose.
+    None means "not verifiable": Check B skips exit-code checking instead of guessing.
     """
     section = _section_after_heading(md_text, r"exit codes?")
     if section is None:
         return None
     raw = [m.group(1) for m in re.finditer(r"`([0-9]+)`", section)]
     raw += [m.group(1) for m in re.finditer(r"(?i)\bexit\s+([0-9]+)\b", section)]
-    codes = {int(token) for token in raw if int(token) <= 255}
+    norm = (token.lstrip("0") or "0" for token in raw)
+    codes = {c for t in norm if len(t) <= 3 and (c := int(t)) <= 255}
     return codes or None

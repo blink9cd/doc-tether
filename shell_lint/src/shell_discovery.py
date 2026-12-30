@@ -38,9 +38,11 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "venv_prune"))
 # .git entry). It keeps this walk out of a session worktree below its root on the marker
 # alone, so the prune holds when no .gitignore lists the worktree or git cannot answer.
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "nested_checkout"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "stdio_utf8"))
 
 import nested_checkout  # noqa: E402 - import follows the sys.path bootstrap above
 import pyproject_config  # noqa: E402 - import follows the sys.path bootstrap above
+import stdio_utf8  # noqa: E402 - import follows the sys.path bootstrap above
 import venv_prune  # noqa: E402 - import follows the sys.path bootstrap above
 
 LOGGER = logging.getLogger(__name__)
@@ -124,6 +126,27 @@ def has_shell_suffix(path: Path) -> bool:
     return path.suffix.lower() in SHELL_SUFFIXES
 
 
+# Windows FILE_ATTRIBUTE_REPARSE_POINT (0x400): junctions, symlinks, mount points.
+_REPARSE_POINT = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+
+
+def _is_reparse_point(info: os.stat_result) -> bool:
+    """True when *info* carries Windows' ``FILE_ATTRIBUTE_REPARSE_POINT`` flag."""
+    return bool(getattr(info, "st_file_attributes", 0) & _REPARSE_POINT)
+
+
+def _is_dir_link_or_reparse(path: Path) -> bool:
+    """True when *path* is a symlink, Windows junction, or reparse point."""
+    isjunction = getattr(os.path, "isjunction", None)
+    if os.path.islink(path) or (isjunction is not None and isjunction(path)):
+        return True
+    try:
+        linfo = os.lstat(path)
+    except OSError:
+        return True
+    return stat.S_ISLNK(linfo.st_mode) or _is_reparse_point(linfo)
+
+
 def _open_regular_flags() -> int:
     """Open flags for a non-blocking, no-follow binary read of a regular file."""
     return (
@@ -147,19 +170,32 @@ def read_bytes_capped(
     try:
         linfo = os.lstat(path)
     except OSError as exc:
-        logger.warning("skipping unreadable file %s: %s", path, exc)
+        logger.warning(
+            "skipping unreadable file %s: %s",
+            stdio_utf8.spell_unsafe(str(path)),
+            stdio_utf8.spell_unsafe(str(exc)),
+        )
         return None
-    if not stat.S_ISREG(linfo.st_mode):
+    if not stat.S_ISREG(linfo.st_mode) or _is_reparse_point(linfo):
         return None
     try:
         fd = os.open(path, _open_regular_flags())
     except OSError as exc:  # pragma: no cover - TOCTOU: vanished/linked after lstat
-        logger.warning("skipping unreadable file %s: %s", path, exc)
+        logger.warning(
+            "skipping unreadable file %s: %s",
+            stdio_utf8.spell_unsafe(str(path)),
+            stdio_utf8.spell_unsafe(str(exc)),
+        )
         return None
     try:
-        if not stat.S_ISREG(
-            os.fstat(fd).st_mode
-        ):  # pragma: no cover - TOCTOU: swapped after lstat
+        finfo = os.fstat(fd)
+        if (
+            not stat.S_ISREG(finfo.st_mode)
+            or (
+                not getattr(os, "O_NOFOLLOW", 0) and not (linfo.st_ino and finfo.st_ino)
+            )
+            or (finfo.st_dev, finfo.st_ino) != (linfo.st_dev, linfo.st_ino)
+        ):
             return None
         chunks: list[bytes] = []
         remaining = max_bytes + 1
@@ -170,7 +206,11 @@ def read_bytes_capped(
             chunks.append(part)
             remaining -= len(part)
     except OSError as exc:  # pragma: no cover - post-open read failure
-        logger.warning("skipping unreadable file %s: %s", path, exc)
+        logger.warning(
+            "skipping unreadable file %s: %s",
+            stdio_utf8.spell_unsafe(str(path)),
+            stdio_utf8.spell_unsafe(str(exc)),
+        )
         return None
     finally:
         os.close(fd)
@@ -215,6 +255,7 @@ def iter_shell_files(folder: Path, excludes: Sequence[Path]) -> list[Path]:
             name
             for name in dirnames
             if name not in _DEFAULT_EXCLUDE_DIRS
+            and not _is_dir_link_or_reparse(base / name)
             and not venv_prune.is_virtualenv(base / name)
             and not nested_checkout.is_nested_checkout(base / name)
             and not pyproject_config.is_under(base / name, excludes)
@@ -225,7 +266,7 @@ def iter_shell_files(folder: Path, excludes: Sequence[Path]) -> list[Path]:
                 info = os.lstat(file_path)
             except OSError:  # pragma: no cover - entry vanished mid-walk
                 continue
-            if not stat.S_ISREG(info.st_mode):
+            if not stat.S_ISREG(info.st_mode) or _is_reparse_point(info):
                 continue
             if file_path.suffix.lower() in _BINARY_SUFFIXES:
                 continue

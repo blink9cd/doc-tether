@@ -2,6 +2,30 @@
 
 Notable changes to this project, newest first.
 
+## 0.5.2 - 2026-12-29
+
+### Fixed
+
+- Hardened Windows executable resolution in `shell_lint` and `shellcheck_md`: drive-relative
+  executable names (such as `C:shellcheck`) are treated as explicit paths, relative and
+  drive-relative `PATH` entries are skipped on Windows, and unresolved bare executable names
+  now raise `FileNotFoundError` before spawning so Windows `CreateProcessW` never falls back
+  to executables in the current working directory.
+- Eliminated quadratic regex backtracking in `shell_lint`'s gcc-format output parser by
+  switching to linear right-side `[SCxxxx]` parsing, matching `shellcheck_md`.
+- Prevented `shellcheck_md` from welding stdout and stderr boundary lines together when
+  stdout lacks a trailing newline, and rejected Windows drive-relative `--glob` patterns
+  (such as `C:*.md`) with `ConfigError`.
+- Tightened path confinement, symlink handling, UTF-8 decoding, and layered config
+  validation across `pyproject_config`, `cli_doc_consistency`, `shell_lint`, and
+  `shellcheck_md`.
+
+### Documentation
+
+- Clarified that `cli_doc_consistency` enforces root-only switches (`GLOBAL_ONLY_KEYS`) on
+  nested `.gates.toml` files, and updated `pyproject_config` public-surface tables to
+  document all re-exported gate/ops helpers, types, and policy constants.
+
 ## 0.5.1 - 2026-12-26
 
 ### Fixed

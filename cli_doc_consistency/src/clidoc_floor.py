@@ -50,7 +50,8 @@ _BACKPORTS: dict[str, str] = {"tomllib": "tomli"}
 
 # A stated version floor: "3.11+", "3.9+", etc. Higher-than-required mentions
 # (e.g. "the 3.13+ gate") are captured too but never fail (stated >= implied).
-_FLOOR_RE = re.compile(r"3\.(\d+)\+")
+# Bound to ASCII digits with a width cap so >4,300-digit tokens never trip int().
+_FLOOR_RE = re.compile(r"3\.([0-9]{1,4})\+")
 
 
 # ---------------------------------------------------------------------------
@@ -73,13 +74,13 @@ def collect_imports(tree: ast.Module) -> tuple[set[str], set[str]]:
     for node in tree.body:
         if isinstance(node, ast.Import):
             hard.update(_top_module(alias.name) for alias in node.names)
-        elif isinstance(node, ast.ImportFrom) and node.module:
+        elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
             hard.add(_top_module(node.module))
     every: set[str] = set()
     for walked in ast.walk(tree):
         if isinstance(walked, ast.Import):
             every.update(_top_module(alias.name) for alias in walked.names)
-        elif isinstance(walked, ast.ImportFrom) and walked.module:
+        elif isinstance(walked, ast.ImportFrom) and walked.level == 0 and walked.module:
             every.add(_top_module(walked.module))
     return hard, every
 

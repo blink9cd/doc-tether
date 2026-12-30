@@ -120,8 +120,8 @@ often not on it. Failing that, the bare name `shellcheck` is run from PATH.
 `--shellcheck`. Run it from a project root, or from a pre-commit hook, beside the
 other linters.
 
-**Exit codes:** `0` clean · `1` findings reported (shellcheck's or `SL004`) · `2` untrusted pyproject
-config (`[tool.shellcheck_md]` malformed or unreadable), a `--files` entry that is not a
+**Exit codes:** `0` clean · `1` findings reported (shellcheck's or `SL004`) · `2` untrusted gate
+config (`shellcheck_md` config malformed or unreadable), a `--files` entry that is not a
 file, a Markdown file that cannot be read as UTF-8 text (every such file is named), a
 temporary script, folder or rc-file copy that could not be written (named as a write, never
 as a missing `shellcheck`), a symlinked rc file (refused, not followed), or `shellcheck`
@@ -132,7 +132,7 @@ could not be run or reached no verdict: not found, unable to start, outlasted
 
 Every extracted block is also run through `shell_lint`'s `SL004` detector, imported from
 `shell_lint` rather than copied, so a script and a Markdown recipe are judged by one rule.
-Most of the tree's bare `mktemp` calls live in Markdown recipes that sessions run by hand,
+Many bare `mktemp` calls sit in Markdown recipes that a reader runs by hand,
 which is why a scripts-only rule would miss most of the leak. What is flagged, what is
 not, the stated limits and the reasoned suppression directive are all in
 [`shell_lint.md`](../shell_lint/shell_lint.md#bare-mktemp-sl004).
@@ -178,7 +178,7 @@ the likely cause, never the "0 finding(s)" a parse that ignored the status repor
 each parent, and falls back to the user's own (`~/.shellcheckrc`, then the XDG or
 `%APPDATA%` one). The extracted scripts live in a temporary directory, so that search
 would never see a project's rc file. The tool therefore runs the same search itself from
-each Markdown file's directory up to the enclosing repository root (stopping before sticky
+each Markdown file's directory up to the enclosing repository root (stopping before
 world-writable directories such as `/tmp`), groups the scripts by the rc file found, writes
 each group to its own subfolder of the temporary directory, and copies that rc file into it
 as `.shellcheckrc` (read via `read_bytes_nofollow` with a 64 KiB cap and written at mode
@@ -238,8 +238,8 @@ as one, which is the very injection the split exists to close.
 A named file is the caller's choice, so neither the directory-name prune nor the virtualenv
 test applies to it, and `--glob` is ignored. The excludes still bind, as ruff's
 `--force-exclude` does in a hook, so a standing exclude means the same in both modes: each
-named file's `[tool.shellcheck_md] exclude` comes from the nearest `pyproject.toml` holding
-that table (see [Configuration](#configuration)), since named files can sit under different
+named file's `shellcheck_md` excludes come from the layered gate configs above it
+(see [Configuration](#configuration)), since named files can sit under different
 projects, unioned with `--exclude`. A file named twice (under two spellings, too, such as
 `a.md` and `<dir>/../a.md`) is linted once, and reported under the spelling given first. A
 symbolic link to a Markdown file is never followed, in either mode: `--root` skips it and
@@ -352,20 +352,21 @@ See `samples/README.md` for why the demonstration block is tagged `ksh`.
 
 ## Configuration
 
-Standing excludes live in a `[tool.shellcheck_md]` table in the nearest `pyproject.toml`
-that has one, looked up from each Markdown file. The rule is the same in both modes, so a
-subproject's own excludes bind a `--root` run of the tree above it exactly as they bind a
-pre-commit run on its files. A `pyproject.toml` without the table is passed over, as ruff
-passes over one without `[tool.ruff]`, so a subproject's unrelated `pyproject.toml` cannot
-cancel the excludes above it; a table with no `exclude` key does stop the search, meaning
-"no standing excludes here". The `exclude` key is a list of strings (paths relative to the
-`pyproject.toml` directory); they are resolved and unioned with any `--exclude` flags passed
-on the command line. No table or no key means no standing excludes. A malformed
-`pyproject.toml` (invalid TOML, a `[tool.shellcheck_md]` that is not a table, non-list
-`exclude`, non-string entry) is exit 2: config that cannot be trusted must stop the gate,
-not silently shrink it. With `--root`, the one nearest the root is read even when no file is
-found under it. The table is the repository's own configuration, so an `exclude` in it can
-hide that repository's own blocks from the run; that is by design, and an exclude that hides
+Standing excludes are read across layered gate config: `config/gates/shellcheck_md.toml`,
+ancestor `pyproject.toml` files carrying `[tool.shellcheck_md]`, and `.gates.toml` files
+carrying `[shellcheck_md]`. The rule is the same in both modes, so a subproject's own
+excludes bind a `--root` run of the tree above it just as they bind a `--files` or
+pre-commit run on its files. When targeting a nested directory with `--root`,
+strict-ancestor `.gates.toml` excludes covering the `--root` directory itself are dropped
+so a parent exclude does not silence a direct run on that unit, while `--files` still obeys
+them and narrower or at/below excludes still bind in both modes. Each `exclude` key is a list of strings (paths relative to
+that config file's directory); they are resolved, merged across layers, and unioned with
+any `--exclude` flags passed on the command line. No table or no key means no standing
+excludes. A malformed config file (invalid TOML, a non-table section, non-list `exclude`,
+non-string entry) is exit 2: config that cannot be trusted must stop the gate, not silently
+shrink it. With `--root`, config at and under the root is read even when no file is found
+under it. The config is the repository's own configuration, so an `exclude` in it can hide
+that repository's own blocks from the run; that is by design, and an exclude that hides
 every file says so (next section).
 
 ## When the excludes hide everything: `NOTHING EXAMINED`

@@ -1,10 +1,11 @@
-"""Regression tests for cli_doc_consistency hardening (H16, M7, L7)."""
+"""Regression tests for cli_doc_consistency hardening."""
 
 from __future__ import annotations
 
 import ast
 import io
 import os
+import stat
 import sys
 import tempfile
 import unittest
@@ -20,6 +21,8 @@ import clidoc_follow  # noqa: E402 - follows sys.path bootstrap from cli_doc_con
 import clidoc_render  # noqa: E402 - follows sys.path bootstrap from cli_doc_consistency
 import clidoc_targets  # noqa: E402 - follows sys.path bootstrap from cli_doc_consistency
 from _fixtures import parse_module  # noqa: E402 - beside this module, via top_level_dir
+
+_CLI_STUB = "import argparse\nargparse.ArgumentParser()\n"
 
 
 class ReadDocAndRelativeCandidatesTest(unittest.TestCase):
@@ -163,11 +166,7 @@ class FileTypeAndSizeBoundTest(unittest.TestCase):
         # In-root symlink to a regular CLI file is followed; broken symlink is skipped.
         real_cli = root / "sub" / "cli.py"
         real_cli.parent.mkdir()
-        real_cli.write_text(
-            "import argparse\nargparse.ArgumentParser()\n",
-            encoding="utf-8",
-            newline="\n",
-        )
+        real_cli.write_text(_CLI_STUB, encoding="utf-8", newline="\n")
         in_root_link = root / "alias.py"
         in_root_link.symlink_to(real_cli)
         broken_link = root / "broken.py"
@@ -175,24 +174,124 @@ class FileTypeAndSizeBoundTest(unittest.TestCase):
         found = mod.discover_cli_files(root, (), read_text=mod._read_source)
         self.assertEqual(set(found), {real_cli, in_root_link})
 
+    def test_walk_prunes_junctions_reparse_dirs_and_reparse_files(self) -> None:
+        import stat
+        import types
+
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        root = Path(scratch.name)
+        kept = root / "kept"
+        junc = root / "junc"
+        repdir = root / "repdir"
+        for d in (kept, junc, repdir):
+            d.mkdir()
+            (d / "cli.py").write_text(
+                "import argparse\nargparse.ArgumentParser()\n",
+                encoding="utf-8",
+                newline="\n",
+            )
+        repfile = kept / "rep.py"
+        repfile.write_text(
+            "import argparse\nargparse.ArgumentParser()\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        real_lstat = os.lstat
+
+        def fake_lstat(path: object, *args: object, **kwargs: object) -> object:
+            p = Path(str(path))
+            if p == repdir:
+                return types.SimpleNamespace(
+                    st_mode=stat.S_IFDIR | 0o755, st_file_attributes=0x400
+                )
+            if p == repfile:
+                return types.SimpleNamespace(
+                    st_mode=stat.S_IFREG | 0o644, st_file_attributes=0x400
+                )
+            return real_lstat(path, *args, **kwargs)  # type: ignore[arg-type]
+
+        with (
+            mock.patch.object(
+                os.path,
+                "isjunction",
+                side_effect=lambda p: Path(str(p)) == junc,
+                create=True,
+            ),
+            mock.patch.object(os, "lstat", side_effect=fake_lstat),
+            mock.patch.object(Path, "lstat", lambda self: fake_lstat(self)),
+        ):
+            found = mod.discover_cli_files(root, (), read_text=mod._read_source)
+        self.assertEqual(found, [kept / "cli.py"])
+        # Vanished directory (lstat raises OSError) is pruned fail-closed.
+        with mock.patch.object(os, "lstat", side_effect=OSError("gone")):
+            self.assertTrue(clidoc_targets._is_dir_link_or_reparse(kept))
+
     def test_safe_walk_and_resolve_error_paths(self) -> None:
         scratch = tempfile.TemporaryDirectory()
         self.addCleanup(scratch.cleanup)
         root = Path(scratch.name)
         missing = root / "missing.py"
-        self.assertFalse(clidoc_targets._is_safe_walk_file(missing, root))
+        self.assertIsNone(clidoc_targets._is_safe_walk_file(missing, root))
         with mock.patch.object(
             clidoc_targets.pyproject_config,
             "is_under",
             side_effect=RuntimeError("symlink loop"),
         ):
             self.assertTrue(clidoc_targets._safe_is_under(missing, ()))
-        with mock.patch.object(
-            Path, "resolve", side_effect=RuntimeError("symlink loop")
+        with (
+            mock.patch.object(Path, "resolve", side_effect=RuntimeError("loop")),
+            mock.patch.object(mod, "_read_source") as read_src,
         ):
             self.assertIsNone(clidoc_targets._safe_resolve(root))
             with self.assertRaises(mod.TargetError):
-                mod.discover_cli_files(root, (), read_text=mod._read_source)
+                mod.discover_cli_files(root, (), read_text=read_src)
+            with self.assertRaises(mod.TargetError):
+                clidoc_targets.resolve_doc_path(root / "tool.py", scan_root=root)
+            with self.assertRaises(mod.TargetError):
+                mod._analyze_targets([root / "tool.py"], sys.executable, scan_root=root)
+            read_src.assert_not_called()
+
+    def test_scan_refuses_escaping_doc_symlinks_but_allows_in_root_doc_symlink(
+        self,
+    ) -> None:
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        outside = tempfile.TemporaryDirectory()
+        self.addCleanup(outside.cleanup)
+        root = Path(scratch.name)
+        secret_doc = Path(outside.name) / "secret.md"
+        secret_doc.write_text(
+            "| Option |\n| --- |\n| `--secret` |\n", encoding="utf-8", newline="\n"
+        )
+        sub = root / "pkg"
+        sub.mkdir()
+        tool = sub / "tool.py"
+        tool.write_text(
+            "import argparse\np = argparse.ArgumentParser()\np.add_argument('--x')\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        # Escaping sibling tool.md and escaping README.md are both refused.
+        (sub / "tool.md").symlink_to(secret_doc)
+        (sub / "README.md").symlink_to(secret_doc)
+        results = mod._analyze_targets([tool], sys.executable, scan_root=root)
+        self.assertTrue(
+            any("no companion doc" in f.message for f in results[tool]),
+            f"expected missing-doc finding, got {results[tool]!r}",
+        )
+        # An in-root symlinked README.md is allowed when sibling is unsafe.
+        real_readme = root / "real_readme.md"
+        real_readme.write_text(
+            "| Option |\n| --- |\n| `--x` |\n", encoding="utf-8", newline="\n"
+        )
+        (root / "README.md").symlink_to(real_readme)
+        resolved = clidoc_targets.resolve_doc_path(tool, scan_root=root)
+        self.assertEqual(resolved, root / "README.md")
+        results_ok = mod._analyze_targets([tool], sys.executable, scan_root=root)
+        self.assertEqual(
+            [f for f in results_ok[tool] if f.severity == mod.SEVERITY_GATING], []
+        )
 
 
 class BoundedHelpOutputTest(unittest.TestCase):
@@ -302,8 +401,7 @@ class ErrorEscapingAndSymlinkLoopTest(unittest.TestCase):
         self.assertIn("\\x07", escaped)
 
     def test_main_escapes_control_chars_in_stderr(self) -> None:
-        err = io.StringIO()
-        out = io.StringIO()
+        out, err = io.StringIO(), io.StringIO()
         with redirect_stdout(out), redirect_stderr(err):
             code = mod.main(["--path", "/nonexistent\x1b[31m/tool.py"])
         self.assertEqual(code, 2)
@@ -327,8 +425,7 @@ class ErrorEscapingAndSymlinkLoopTest(unittest.TestCase):
                 raise RuntimeError("symlink loop")
             return orig_resolve(self_path, strict=strict)
 
-        err = io.StringIO()
-        out = io.StringIO()
+        out, err = io.StringIO(), io.StringIO()
         with (
             mock.patch.object(Path, "resolve", fail_on_loop),
             redirect_stdout(out),
@@ -338,16 +435,61 @@ class ErrorEscapingAndSymlinkLoopTest(unittest.TestCase):
         self.assertEqual(code, 2)
         self.assertIn("cannot resolve --exclude", err.getvalue())
 
-    def test_check_regular_file_rejects_non_regular_mode(self) -> None:
-        import stat
-        import clidoc_targets
-
-        fake_stat = mock.Mock(st_mode=stat.S_IFIFO | 0o600, st_size=0)
+    def test_read_regular_bytes_rejects_non_regular_and_growing_file(self) -> None:
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        sample = Path(scratch.name) / "sample.py"
+        sample.write_text("x = 1\n" * 40, encoding="utf-8", newline="\n")
+        fake_fifo = mock.Mock(st_mode=stat.S_IFIFO | 0o600, st_size=0)
         with (
-            mock.patch.object(Path, "stat", return_value=fake_stat),
+            mock.patch.object(os, "fstat", return_value=fake_fifo),
             self.assertRaises(OSError),
         ):
-            clidoc_targets._check_regular_file(Path("pipe.py"))
+            clidoc_targets._read_regular_bytes(sample)
+        # File whose fstat st_size reports 0 (e.g. growing file) still enforces the read cap.
+        fake_zero = mock.Mock(st_mode=stat.S_IFREG | 0o644, st_size=0)
+        with (
+            mock.patch.object(os, "fstat", return_value=fake_zero),
+            mock.patch.object(clidoc_targets, "MAX_FILE_BYTES", 16),
+            self.assertRaises(OSError),
+        ):
+            clidoc_targets._read_regular_bytes(sample)
+
+    def test_toctou_identity_pinning_rejects_swapped_file(self) -> None:
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        root = Path(scratch.name).resolve()
+        sub = root / "sub"
+        sub.mkdir()
+        real_cli = sub / "tool.py"
+        real_cli.write_text(_CLI_STUB, encoding="utf-8", newline="\n")
+        link, dir_link = root / "alias.py", root / "dir_alias.py"
+        link.symlink_to(real_cli)
+        dir_link.symlink_to(sub)
+        info = real_cli.lstat()
+        eid = (info.st_dev, info.st_ino)
+        self.assertEqual(
+            clidoc_targets._is_safe_walk_file(link, root), (real_cli, *eid)
+        )
+        self.assertIsNone(clidoc_targets._is_safe_walk_file(dir_link, root))
+        self.assertIn(
+            b"ArgumentParser",
+            clidoc_targets._read_regular_bytes(real_cli, expected_id=eid),
+        )
+        bad_id = (info.st_dev, info.st_ino + 1)
+        with self.assertRaises(OSError):
+            clidoc_targets._read_regular_bytes(real_cli, expected_id=bad_id)
+        with mock.patch.object(
+            clidoc_targets, "_is_safe_walk_file", return_value=(real_cli, *bad_id)
+        ):
+            self.assertEqual(
+                mod.discover_cli_files(root, (), read_text=mod._read_source), []
+            )
+        with (
+            mock.patch.object(clidoc_targets, "_is_safe_walk_file", return_value=None),
+            self.assertRaises(mod.TargetError),
+        ):
+            mod._analyze_targets([real_cli], sys.executable, scan_root=root)
 
 
 if __name__ == "__main__":

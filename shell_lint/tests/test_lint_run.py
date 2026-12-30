@@ -15,7 +15,7 @@ import sys
 import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -67,8 +67,33 @@ class TestParseShellcheckLine(unittest.TestCase):
         self.assertEqual(finding.path, r"C:\scripts\foo.sh")
 
     def test_non_matching_lines(self) -> None:
-        self.assertIsNone(shell_lint.parse_shellcheck_line(""))
-        self.assertIsNone(shell_lint.parse_shellcheck_line("In foo.sh line 3:"))
+        parse = shell_lint.parse_shellcheck_line
+        self.assertIsNone(parse(""))
+        self.assertIsNone(parse("In foo.sh line 3:"))
+        self.assertIsNone(parse("[SC2086]"))
+        self.assertIsNone(parse("no-open]"))
+        self.assertIsNone(parse("foo.sh:1:1: warning: msg [NOTSC]"))
+        self.assertIsNone(parse("foo.sh:1:1: warning: msg [SC]"))
+        self.assertIsNone(parse("foo.sh:1:1: warning: msg[SC2086]"))
+        self.assertIsNone(parse("not a finding [SC2086]"))
+
+    def test_rejects_oversized_and_non_ascii_line_column_tokens(self) -> None:
+        parse = shell_lint.parse_shellcheck_line
+        huge = "9" * 4400
+        self.assertIsNone(parse(f"foo.sh:{huge}:1: warning: msg [SC2086]"))
+        self.assertIsNone(parse(f"foo.sh:1:{huge}: warning: msg [SC2086]"))
+        self.assertIsNone(parse("foo.sh:\u0661:1: warning: msg [SC2086]"))
+        self.assertIsNone(parse("foo.sh:1:\u0661: warning: msg [SC2086]"))
+
+    def test_long_whitespace_non_matching_line_is_linear(self) -> None:
+        """Whitespace-heavy lines (including SC-suffixed ones) stay linear in _GCC_HEAD_RE."""
+        parse = shell_lint.parse_shellcheck_line
+        self.assertIsNone(parse("a.sh:1:1: warning: " + " " * 50_000 + "x"))
+        self.assertIsNone(parse(" " * 50_000))
+        self.assertIsNone(parse("x" + " " * 50_000 + " [SC2086]"))
+        parsed = parse("a.sh:1:1: warning: msg" + " " * 50_000 + " [SC2086]")
+        assert parsed is not None
+        self.assertEqual(parsed.code, "SC2086")
 
 
 class TestTimeoutBound(unittest.TestCase):
@@ -152,6 +177,7 @@ class TestSecurityHardening(unittest.TestCase):
             [
                 "shellcheck",
                 shell_lint.GCC_FORMAT_FLAG,
+                shell_lint.FOLLOW_SOURCES_FLAG,
                 "--",
                 "-V",
                 "--bad-opt",
@@ -311,6 +337,8 @@ class TestSecurityHardening(unittest.TestCase):
             "cmd",
             "cmd.exe",
             "CMD.EXE",
+            "%COMSPEC%",
+            "%comspec%",
             r"C:\Windows\System32\cmd.exe",
             "sc.cmd.",
             "sc.cmd ",
@@ -349,16 +377,14 @@ class TestSecurityHardening(unittest.TestCase):
     def test_windows_path_normalization_handles_segment_ads_and_dot_segments(
         self,
     ) -> None:
-        """Path normalization strips segment ADS and resolves dot segments."""
-        norm = shell_lint.shellcheck_argv._normalized_windows_path
-        self.assertEqual(norm(r"C:\a:stream\mysh.exe"), "c:/a/mysh.exe")
-        self.assertEqual(norm(r"C:\:stream\custom\mysh.exe"), "c:/custom/mysh.exe")
-        self.assertEqual(norm(r"C:\other\..\custom\mysh.exe"), "c:/custom/mysh.exe")
-        self.assertEqual(norm(r"C:\.\custom\mysh.exe"), "c:/custom/mysh.exe")
-        self.assertEqual(norm(r"custom\mysh.exe"), "custom/mysh.exe")
+        """is_cmd_invoked_executable delegates to argv_budget (ADS, dots, UNC, rootedness)."""
         is_cmd = shell_lint.shellcheck_argv.is_cmd_invoked_executable
         self.assertTrue(is_cmd(r"C:\a:stream\mysh.exe", comspec=r"C:\a\mysh.exe"))
         self.assertFalse(is_cmd(r"C:\a:stream\mysh.exe", comspec=r"C:\stream\mysh.exe"))
+        self.assertTrue(
+            is_cmd(r"\\?\UNC\server\share\mysh.exe", comspec=r"\\server\share\mysh.exe")
+        )
+        self.assertFalse(is_cmd(r"\custom\mysh.exe", comspec=r"custom\mysh.exe"))
 
     def test_resolve_shellcheck_handles_explicit_posix_and_win32_without_cwd(
         self,
@@ -376,29 +402,87 @@ class TestSecurityHardening(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             cwd_dir = root / "cwd"
+            rel_sub = cwd_dir / "sub"
             bin_dir = root / "bin"
             cwd_dir.mkdir()
+            rel_sub.mkdir()
             bin_dir.mkdir()
             (cwd_dir / "shellcheck.CMD").write_text("", encoding="utf-8", newline="\n")
+            (rel_sub / "shellcheck.CMD").write_text("", encoding="utf-8", newline="\n")
             real_shim = bin_dir / "shellcheck.CMD"
             real_shim.write_text("", encoding="utf-8", newline="\n")
-            path_env = os.pathsep.join(["", ".", str(bin_dir)])
-            with mock.patch.dict(
-                os.environ,
-                {"PATH": path_env, "PATHEXT": os.pathsep.join([".EXE", ".CMD"])},
-            ):
-                self.assertEqual(
-                    shell_lint.resolve_shellcheck("shellcheck", platform="win32"),
-                    str(real_shim),
-                )
-                self.assertEqual(
-                    shell_lint.resolve_shellcheck("shellcheck.CMD", platform="win32"),
-                    str(real_shim),
-                )
-                self.assertEqual(
-                    shell_lint.resolve_shellcheck("missing_sc", platform="win32"),
-                    "missing_sc",
-                )
+            path_env = os.pathsep.join(
+                ["", ".", ".\\", "./", "sub", "C:", r"sub\..", str(bin_dir)]
+            )
+            prev_cwd = os.getcwd()
+            os.chdir(cwd_dir)
+            try:
+                with mock.patch.dict(
+                    os.environ,
+                    {"PATH": path_env, "PATHEXT": os.pathsep.join([".EXE", ".CMD"])},
+                ):
+                    self.assertEqual(
+                        shell_lint.resolve_shellcheck("C:shellcheck", platform="win32"),
+                        "C:shellcheck",
+                    )
+                    self.assertEqual(
+                        shell_lint.resolve_shellcheck("shellcheck", platform="win32"),
+                        str(real_shim),
+                    )
+                    self.assertEqual(
+                        shell_lint.resolve_shellcheck(
+                            "shellcheck.CMD", platform="win32"
+                        ),
+                        str(real_shim),
+                    )
+                    self.assertEqual(
+                        shell_lint.resolve_shellcheck("missing_sc", platform="win32"),
+                        "missing_sc",
+                    )
+                    with self.assertRaises(FileNotFoundError):
+                        shell_lint.require_resolved_shellcheck(
+                            "missing_sc", platform="win32"
+                        )
+                    self.assertEqual(
+                        shell_lint.require_resolved_shellcheck(
+                            "shellcheck", platform="win32"
+                        ),
+                        str(real_shim),
+                    )
+                with mock.patch("shutil.which", return_value=None):
+                    self.assertEqual(
+                        shell_lint.require_resolved_shellcheck(
+                            "missing_sc", platform="linux"
+                        ),
+                        "missing_sc",
+                    )
+            finally:
+                os.chdir(prev_cwd)
+
+    def test_resolve_shellcheck_skips_posix_and_drive_relative_path_entries_on_nt(
+        self,
+    ) -> None:
+        """On Windows hosts, /tools, /, \\tools, and C:tools are skipped on PATH."""
+        valid_dir = r"C:\valid_tools"
+        expected = os.path.join(valid_dir, "shellcheck.EXE")
+        checked: list[str] = []
+
+        def fake_isfile(candidate: str) -> bool:
+            checked.append(candidate)
+            return candidate == expected or not candidate.startswith(valid_dir)
+
+        # A drive letter holds the POSIX separator, so the Windows one is pinned as well.
+        path_env = ";".join(["/tools", "/", r"\tools", "C:tools", valid_dir])
+        with (
+            mock.patch.object(os, "name", "nt"),
+            mock.patch.object(os, "pathsep", ";"),
+            mock.patch.object(shell_lint.shellcheck_argv, "Path", PureWindowsPath),
+            mock.patch("os.path.isfile", side_effect=fake_isfile),
+            mock.patch.dict(os.environ, {"PATH": path_env, "PATHEXT": ".EXE;.CMD"}),
+        ):
+            resolved = shell_lint.resolve_shellcheck("shellcheck", platform="win32")
+        self.assertEqual(resolved, expected)
+        self.assertEqual(checked, [expected])
 
     def test_combine_output_separates_non_empty_streams_with_newline(self) -> None:
         """stdout lacking a trailing newline must not weld onto stderr."""

@@ -47,6 +47,14 @@ class ParseShellcheckLineTests(unittest.TestCase):
         assert parsed is not None
         self.assertEqual((parsed.code, parsed.message), ("SC2086", "msg"))
 
+    def test_rejects_oversized_and_non_ascii_line_column_tokens(self) -> None:
+        parse = sut.parse_shellcheck_line
+        huge = "9" * 4400
+        self.assertIsNone(parse(f"a.sh:{huge}:1: warning: m [SC2086]"))
+        self.assertIsNone(parse(f"a.sh:1:{huge}: warning: m [SC2086]"))
+        self.assertIsNone(parse("a.sh:\u0661:1: warning: m [SC2086]"))
+        self.assertIsNone(parse("a.sh:1:\u0661: warning: m [SC2086]"))
+
 
 class FindingsFromOutputTests(unittest.TestCase):
     def test_maps_known_and_skips_rest(self) -> None:
@@ -146,3 +154,14 @@ class IndentedBlockFindingTests(unittest.TestCase):
         ).findings
         self.assertEqual(len(findings), 1)
         self.assertEqual((findings[0].line, findings[0].column), (21, 8))
+
+    def test_form_feed_and_line_separator_do_not_drop_findings(self) -> None:
+        block = sut.ShellBlock(
+            Path("notes.md"), 1, 20, "bash", ("echo $x",), body_indent=0
+        )
+        findings = sut._findings_from_output(
+            "/tmp/s.sh:2:6: note: bad\x0cchar and\u2028sep. [SC2086]\n",
+            {sut._norm("/tmp/s.sh"): block},
+        ).findings
+        self.assertEqual(len(findings), 1)
+        self.assertEqual(findings[0].code, "SC2086")

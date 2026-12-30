@@ -293,6 +293,38 @@ class HelpBlockMirrorTest(unittest.TestCase):
         )
         self.assertEqual(findings, [])
 
+    def test_run_help_catches_drifted_default_in_described_group(self) -> None:
+        tree = parse_module(
+            """
+            import argparse
+            def main():
+                p = argparse.ArgumentParser()
+                g = p.add_argument_group(title="Input", description="Input options.")
+                g.add_argument("--limit", type=int, default=5, help="max items")
+                return 0
+            """
+        )
+        md = (
+            "```\nusage: t [--limit N]\n\nInput:\n  Input options.\n\n"
+            "  --limit N  max items (default: 9)\n```\n"
+        )
+        render = (
+            "usage: t [--limit N]\n\nInput:\n  Input options.\n\n"
+            "  --limit N  max items (default: 5)\n"
+        )
+        findings = mod.check_md_mirror(
+            Path("t.py"),
+            Path("README.md"),
+            tree,
+            md,
+            render_help=lambda _p, _py: render,
+            python="py",
+            run_help=True,
+        )
+        wrong = [f for f in findings if f.context == "--limit"]
+        self.assertEqual(len(wrong), 1)
+        self.assertEqual(wrong[0].severity, mod.SEVERITY_GATING)
+
     def test_a_table_and_a_block_cover_together(self) -> None:
         md = (
             "| Option |\n| --- |\n| `--path P` |\n| `--json` |\n\n"

@@ -3,34 +3,22 @@
 Private to ``cli_doc_consistency`` (it lives in that folder's ``src/``); see
 ``clidoc_model`` for why every module here carries the tool's prefix.
 
-The two halves belong together because they answer one question, *what is in scope*,
-from opposite directions: the config supplies the standing exclusions, and the walk
-applies them alongside the built-in prunes. Splitting them would put the reader of
-``[tool.cli_doc_consistency] exclude`` in one file and its only consumer in another.
-
-What counts as a CLI is *not* decided here: the walk asks ``clidoc_astcli`` and keeps the
-files it says yes to. That one predicate is the whole difference between "this file is in
-scope" and "this file is a subject", and it belongs with the rest of the AST reading. The
-one part that lives here is finding, on disk, the module an import names, because a
-parser class built elsewhere is followed through it and the AST reader reads no files.
-
-``read_config_excludes`` resolves the pyproject by walking up from the caller's *target*
-path, never from the process working directory, so the verdict is a function of what the
-tool was pointed at rather than where it was launched. That
+Answers *what is in scope*: standing config exclusions, built-in prunes, CLI detection via
+``clidoc_astcli``, and resolving imported modules on disk. ``read_config_excludes`` walks
+up from the caller's *target* path, never the process cwd, so the verdict depends on what
+the tool was pointed at rather than where it was launched. That
 property lives in the ``start`` parameter, so it survives this module's location.
 
 Entry point assumptions
 -----------------------
-Reads the filesystem (a directory walk, the config read, and the modules a parser class
-is resolved through) through injected seams, so
-tests never touch the real tree. No streams and no subprocesses. The three sibling
-libraries it needs are bootstrapped here rather than inherited from the parent's
-``sys.path`` inserts, so importing this module on its own needs no import order.
+Reads the filesystem through injected seams so tests never touch the real tree. No streams
+or subprocesses; sibling libraries are bootstrapped below.
 """
 
 from __future__ import annotations
 
 import ast
+import io
 import os
 import stat
 import sys
@@ -52,13 +40,7 @@ from clidoc_astcli import (
 from clidoc_follow import followed_modules
 from clidoc_model import TargetError
 
-# venv_prune owns the name-independent virtualenv test (PEP 405's pyvenv.cfg marker).
-# _DEFAULT_EXCLUDE_DIRS below names only ".venv", so without it every third-party CLI
-# module under site-packages is checked for a companion doc. pyproject_config owns the one
-# nearest-pyproject [tool.<name>] read: the walk, the parse, the stop-the-gate rule for
-# config that cannot be trusted, and what a resolved entry means (a subtree).
-# nested_checkout owns the "top of another checkout?" test, so a session worktree below
-# the walk root is never read as this tree's CLIs. All three are
+# venv_prune, pyproject_config, and nested_checkout are
 # sibling per-tool folders, resolved from this file's own location two levels up.
 for _sibling in ("venv_prune", "pyproject_config", "nested_checkout"):
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent.parent / _sibling))
@@ -69,51 +51,19 @@ import venv_prune  # noqa: E402 - import follows the sys.path bootstrap above
 
 
 # --- Discovery --------------------------------------------------------------
-# Caches and environments, plus packaging output: `pip install .` leaves build/lib/ copies
-# of every CLI (each without its doc), and dist/, .tox/ and .nox/ hold the same kind of
-# derived tree, so walking them reports drift in files nobody edits.
 _DEFAULT_EXCLUDE_DIRS: frozenset[str] = frozenset(
-    {
-        ".git",
-        "node_modules",
-        "__pycache__",
-        ".mypy_cache",
-        ".ruff_cache",
-        ".venv",
-        "build",
-        "dist",
-        ".tox",
-        ".nox",
-    }
+    ".git node_modules __pycache__ .mypy_cache .ruff_cache .venv build dist .tox .nox".split()
 )
 
 
 _PY_SUFFIX = ".py"
-
-
 _MD_SUFFIX = ".md"
-
-
 _README_NAME = "README.md"
-
-
 _TEST_PREFIX = "test_"
-
-
 _SRC_DIR = "src"  # a tool's private-module folder, one of the places an import is found
-
-
 _CONFIG_TABLE = "cli_doc_consistency"  # the pyproject [tool.<name>] table read
-
-
-_EXCLUDE_KEY = (
-    "exclude"  # the [tool.cli_doc_consistency] key holding standing prune paths
-)
-
-
+_EXCLUDE_KEY = "exclude"  # the [tool.cli_doc_consistency] key holding prune paths
 _RUN_HELP_KEY = "run_help"  # opt in to executing the target's --help for defaults
-
-
 _CHECK_POSITIONALS_KEY = "check_positionals"  # opt in to Check D
 
 
@@ -123,7 +73,7 @@ ConfigError = pyproject_config.ConfigError
 
 
 # ---------------------------------------------------------------------------
-# Config: [tool.cli_doc_consistency].exclude from the nearest pyproject.
+# Config: cli_doc_consistency.exclude across layered gate configs.
 # ---------------------------------------------------------------------------
 def read_config_excludes(
     start: Path,
@@ -131,19 +81,7 @@ def read_config_excludes(
     is_file: pyproject_config.IsFileFn = pyproject_config.default_is_file,
     read_text: pyproject_config.ReadTextFn = pyproject_config.default_read_text,
 ) -> tuple[Path, ...]:
-    """Resolved ``[tool.cli_doc_consistency] exclude`` paths from the nearest pyproject above *start*.
-
-    The walk, the parse, the list-of-strings validation and the
-    resolve-against-the-pyproject's-own-directory rule belong to ``pyproject_config``;
-    what is left here is which table and key this gate reads, and that the result is an
-    ordered tuple. No pyproject / no table / no key -> ``()``; a malformed file or a
-    non-list / non-string value raises :class:`ConfigError`.
-
-    The seams carry defaults rather than being required, so the reader stays callable as
-    a plain ``Callable[[Path], Sequence[Path]]``. Tests inject fakes through them rather
-    than bounding the climb with a ``stop=`` ceiling: a faked filesystem never reaches a
-    real pyproject at all, where a ceiling only keeps the climb short of one.
-    """
+    """Resolved ``cli_doc_consistency`` ``exclude`` paths across layered gate configs."""
     lists = pyproject_config.read_path_lists(
         start,
         table=_CONFIG_TABLE,
@@ -181,9 +119,7 @@ def read_config_switches(
 ) -> ConfigSwitches:
     """``run_help`` and ``check_positionals`` merged across layered gate configs above *start*.
 
-    Reads ``config/gates/cli_doc_consistency.toml``, legacy ``pyproject.toml``, and
-    ``.gates.toml`` from lowest to highest precedence; a closer layer overrides any key
-    it declares while inheriting omitted keys (defaulting to ``False``).
+    Closer layers override declared keys while inheriting omitted keys (default ``False``).
     """
     sources = pyproject_config.read_gate_sources(
         _CONFIG_TABLE,
@@ -209,13 +145,38 @@ def read_config_switches(
 MAX_FILE_BYTES = 10 * 1024 * 1024
 
 
-def _check_regular_file(path: Path) -> None:
-    """Verify *path* is a regular file within :data:`MAX_FILE_BYTES` before opening it."""
-    info = path.stat()
-    if not stat.S_ISREG(info.st_mode):
-        raise OSError(f"not a regular file: {path}")
-    if info.st_size > MAX_FILE_BYTES:
+def _read_regular_bytes(
+    path: Path, *, expected_id: tuple[int, int] | None = None
+) -> bytes:
+    """Open *path* non-blockingly, verify regular + size (+ optional identity), read capped."""
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_BINARY", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_NOCTTY", 0)
+        | (getattr(os, "O_NOFOLLOW", 0) if expected_id is not None else 0)
+    )
+    fd = os.open(path, flags)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise OSError(f"not a regular file: {path}")
+        if expected_id is not None and (
+            (not getattr(os, "O_NOFOLLOW", 0) and not (expected_id[1] and info.st_ino))
+            or (info.st_dev, info.st_ino) != expected_id
+        ):
+            raise OSError(f"file identity changed before open: {path}")
+        if info.st_size > MAX_FILE_BYTES:
+            raise OSError(f"file exceeds {MAX_FILE_BYTES} bytes: {path}")
+        with os.fdopen(fd, "rb") as handle:
+            fd = -1
+            raw = handle.read(MAX_FILE_BYTES + 1)
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    if len(raw) > MAX_FILE_BYTES:
         raise OSError(f"file exceeds {MAX_FILE_BYTES} bytes: {path}")
+    return raw
 
 
 def _safe_resolve(path: Path) -> Path | None:
@@ -234,47 +195,81 @@ def _safe_is_under(path: Path, excludes: Sequence[Path]) -> bool:
         return True
 
 
-def _is_safe_walk_file(candidate: Path, walk_root: Path) -> bool:
-    """True when *candidate* is a regular file that does not escape *walk_root*."""
+#: Windows FILE_ATTRIBUTE_REPARSE_POINT (0x400): junctions, symlinks, mount points.
+_REPARSE_POINT = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+
+
+def _is_dir_link_or_reparse(path: Path) -> bool:
+    """True when *path* is a symlink, Windows junction, or reparse point."""
+    isjunction = getattr(os.path, "isjunction", None)
+    if os.path.islink(path) or (isjunction is not None and isjunction(path)):
+        return True
+    try:
+        linfo = os.lstat(path)
+    except OSError:
+        return True
+    return stat.S_ISLNK(linfo.st_mode) or bool(
+        getattr(linfo, "st_file_attributes", 0) & _REPARSE_POINT
+    )
+
+
+def _is_safe_walk_file(
+    candidate: Path, walk_root: Path
+) -> tuple[Path, int, int] | None:
+    """Return ``(resolved, st_dev, st_ino)`` if *candidate* is a safe regular file."""
     try:
         linfo = candidate.lstat()
     except OSError:
-        return False
+        return None
+    target, info = candidate, linfo
     if stat.S_ISLNK(linfo.st_mode):
-        target = _safe_resolve(candidate)
-        if target is None or (target != walk_root and walk_root not in target.parents):
-            return False
+        resolved = _safe_resolve(candidate)
+        if resolved is None or (
+            resolved != walk_root and walk_root not in resolved.parents
+        ):
+            return None
         try:
-            info = candidate.stat()
+            target, info = resolved, resolved.lstat()
         except OSError:
-            return False
-        return stat.S_ISREG(info.st_mode)
-    return stat.S_ISREG(linfo.st_mode)
+            return None
+    if getattr(info, "st_file_attributes", 0) & _REPARSE_POINT or not stat.S_ISREG(
+        info.st_mode
+    ):
+        return None
+    return (target, info.st_dev, info.st_ino)
 
 
-def _read_text(path: Path) -> str:
+def _read_text(path: Path, *, expected_id: tuple[int, int] | None = None) -> str:
     """Read a doc as UTF-8; an undecodable one raises :class:`UnicodeDecodeError`."""
-    _check_regular_file(path)
-    return path.read_text(encoding="utf-8")
+    raw = _read_regular_bytes(path, expected_id=expected_id)
+    return io.TextIOWrapper(io.BytesIO(raw), encoding="utf-8").read()
 
 
-def _read_source(path: Path) -> str:
-    """Read Python source the way Python does: its coding cookie or BOM, else UTF-8.
-
-    An undecodable file raises :class:`UnicodeDecodeError`, and a malformed cookie a
-    :class:`SyntaxError`, which the callers below turn into a skip or an exit 2.
-    """
-    _check_regular_file(path)
-    with tokenize.open(path) as handle:
-        return handle.read()
+def _read_source(path: Path, *, expected_id: tuple[int, int] | None = None) -> str:
+    """Read Python source via its coding cookie or BOM, else UTF-8."""
+    raw = _read_regular_bytes(path, expected_id=expected_id)
+    encoding, _lines = tokenize.detect_encoding(io.BytesIO(raw).readline)
+    return io.TextIOWrapper(io.BytesIO(raw), encoding=encoding).read()
 
 
-# What reading and parsing one source file can raise on hostile or merely unusual
-# input, beside the ordinary OSError / SyntaxError: a coding cookie naming a codec that
-# is not a text encoding (LookupError), and a source deep enough to overflow the
-# parser's stack (MemoryError, "Parser stack overflowed") or the compiler's
-# (RecursionError). ValueError covers an undecodable byte (UnicodeDecodeError is one)
-# and the null-byte refusal of older interpreters. Each is a property of that one file.
+def _read_walk_source(path: Path, walk_root: Path) -> str:
+    """Read *path* as Python source only if it resolves safely under *walk_root*."""
+    safe = _is_safe_walk_file(path, walk_root)
+    if safe is None:
+        raise OSError(f"unsafe walk file: {path}")
+    return _read_source(safe[0], expected_id=(safe[1], safe[2]))
+
+
+def _pinned_source_reader(
+    read_text: Callable[[Path], str], safe: tuple[Path, int, int]
+) -> Callable[[Path], str]:
+    """Pin *read_text* to *safe*'s resolved path and file identity when using default I/O."""
+    if read_text is not _read_source:
+        return read_text
+    resolved, st_dev, st_ino = safe
+    return lambda _path: _read_source(resolved, expected_id=(st_dev, st_ino))
+
+
 _UNPARSEABLE = (
     OSError,
     SyntaxError,
@@ -298,11 +293,8 @@ def parse_source(path: Path, read_text: Callable[[Path], str]) -> ast.Module:
 
 
 # --- Resolving a parser class through the imports -----------------------------
-#: Each module's facts by path, shared by every predicate built during one walk, so a
-#: helper imported by many tools is read once; None records a file that could not be
-#: read. Facts, not trees: a whole-tree walk holding every parsed module alive at once
-#: cost hundreds of megabytes, where the facts are each module's classes, imports, and
-#: call targets.
+#: Per-path module facts shared across one walk (None = unreadable/unparseable).
+#: Stores facts rather than ASTs to keep whole-tree walk memory bounded.
 FactsCache = dict[str, ModuleFacts | None]
 
 
@@ -327,28 +319,30 @@ def _cached_facts(
     return cache[key]
 
 
-def _module_candidates(importer: Path, module: str) -> tuple[Path, ...]:
-    """Where an import of *module* from the file *importer* is looked for, in order.
-
-    The importer's own folder, its ``src/``, and a sibling folder named for the module:
-    the three places this repository's ``sys.path`` bootstraps put a module. An importer
-    that is itself in a ``src/`` also looks one level higher, since its tool's sibling
-    folders sit beside the tool, not beside ``src/``. A dotted name is not followed,
-    since its file depends on a package layout the walk does not model.
-    """
+def _module_candidates(
+    importer: Path, module: str, *, walk_root: Path | None = None
+) -> tuple[Path, ...]:
+    """Where an import of *module* from *importer* is looked for, optionally under *walk_root*."""
     if "." in module:
         return ()
     resolved = _safe_resolve(importer)
     here = (resolved if resolved is not None else importer).parent
     filename = module + _PY_SUFFIX
-    found = (
+    found: tuple[Path, ...] = (
         here / filename,
         here / _SRC_DIR / filename,
         here.parent / module / filename,
     )
     if here.name == _SRC_DIR:
-        return (*found, here.parent.parent / module / filename)
-    return found
+        found = (*found, here.parent.parent / module / filename)
+    if walk_root is None:
+        return found
+    return tuple(
+        cand
+        for cand in found
+        if (cr := _safe_resolve(cand)) is not None
+        and (cr == walk_root or walk_root in cr.parents)
+    )
 
 
 def parser_predicate(
@@ -357,27 +351,29 @@ def parser_predicate(
     *,
     tree: ast.Module | None = None,
     cache: FactsCache | None = None,
+    walk_root: Path | None = None,
 ) -> ParserPredicate:
-    """The predicate that says whether a call in *py_path* builds an argparse parser.
-
-    It resolves a constructor to its class, in the module or through an import found at
-    one of :func:`_module_candidates`, and follows the bases (``clidoc_astcli``). Every
-    file it cannot read or parse counts as absent, so the answer then falls back to the
-    name rule, never an error. *tree* is *py_path* already parsed; *cache* is the walk's.
-    """
+    """Predicate saying whether a call in *py_path* builds an argparse parser."""
     walk_cache: FactsCache = {} if cache is None else cache
     facts = _cached_facts(py_path, read_text, walk_cache, tree)
     if facts is None:
         return names_argument_parser
-    load = _module_loader(read_text, walk_cache)
+    load = _module_loader(read_text, walk_cache, walk_root=walk_root)
     return lambda func: resolves_to_parser(func, facts, load)
 
 
-def _module_loader(read_text: Callable[[Path], str], cache: FactsCache) -> ModuleLoader:
+def _module_loader(
+    read_text: Callable[[Path], str],
+    cache: FactsCache,
+    *,
+    walk_root: Path | None = None,
+) -> ModuleLoader:
     """The loader both follows share: an import's first readable candidate, via *cache*."""
 
     def load(importer: ModuleFacts, module: str) -> ModuleFacts | None:
-        for candidate in _module_candidates(Path(importer.key), module):
+        for candidate in _module_candidates(
+            Path(importer.key), module, walk_root=walk_root
+        ):
             found = _cached_facts(candidate, read_text, cache)
             if found is not None:
                 return found
@@ -391,19 +387,17 @@ def followed_trees(
     read_text: Callable[[Path], str],
     *,
     cache: FactsCache | None = None,
+    walk_root: Path | None = None,
 ) -> tuple[ast.Module, ...]:
-    """The parsed modules a parser built in *py_path* is handed on to (``clidoc_follow``).
-
-    Check B reads their options beside the entry point's own. Each is parsed again here,
-    since the cache keeps facts rather than trees; one that can no longer be read or
-    parsed is left out, as is everything when *py_path* itself cannot be.
-    """
+    """Parsed modules a parser built in *py_path* is handed on to (``clidoc_follow``)."""
     walk_cache: FactsCache = {} if cache is None else cache
     facts = _cached_facts(py_path, read_text, walk_cache)
     if facts is None:
         return ()
     trees: list[ast.Module] = []
-    for module in followed_modules(facts, _module_loader(read_text, walk_cache)):
+    for module in followed_modules(
+        facts, _module_loader(read_text, walk_cache, walk_root=walk_root)
+    ):
         try:
             trees.append(ast.parse(read_text(Path(module.key))))
         except _UNPARSEABLE:
@@ -426,16 +420,21 @@ def resolve_doc_path(
     if explicit_doc is not None:
         return explicit_doc
     sibling = py_path.with_suffix(_MD_SUFFIX)
-    if sibling.is_file() or scan_root is None:
+    if scan_root is None:
         return sibling
-    start = py_path.parent.resolve()
-    root = scan_root.resolve()
+    root = _safe_resolve(scan_root)
+    start = _safe_resolve(py_path.parent)
+    if root is None or start is None:
+        bad = scan_root if root is None else py_path.parent
+        raise TargetError(f"cannot resolve {bad}")
+    if _is_safe_walk_file(sibling, root) is not None:
+        return sibling
     if start != root and root not in start.parents:
         return sibling
     cur = start
     while True:
         candidate = cur / _README_NAME
-        if candidate.is_file():
+        if _is_safe_walk_file(candidate, root) is not None:
             return candidate
         if cur == root:
             return sibling
@@ -467,6 +466,7 @@ def discover_cli_files(
             d
             for d in dirnames
             if d not in _DEFAULT_EXCLUDE_DIRS
+            and not _is_dir_link_or_reparse(here / d)
             and not venv_prune.is_virtualenv(here / d)
             and not nested_checkout.is_nested_checkout(here / d)
             and not _safe_is_under(here / d, excludes)
@@ -475,17 +475,25 @@ def discover_cli_files(
             candidate = here / name
             if candidate.suffix != _PY_SUFFIX or name.startswith(_TEST_PREFIX):
                 continue
-            if not _is_safe_walk_file(candidate, walk_root):
+            safe = _is_safe_walk_file(candidate, walk_root)
+            if safe is None or _safe_is_under(candidate, excludes):
                 continue
-            if _safe_is_under(candidate, excludes):
-                continue
-            # Through the walk's cache: a module already read as another file's import
-            # is not read again, and one that could not be read is skipped either way.
-            # Its facts answer the CLI question, so its tree is freed once they are built.
-            walked = _cached_facts(candidate, read_text, cache)
+            # Reuse cached facts so imported modules are parsed once per walk.
+            walked = _cached_facts(
+                candidate, _pinned_source_reader(read_text, safe), cache
+            )
             if walked is None:
                 continue  # one bad file never wedges the walk
-            is_parser = parser_predicate(candidate, read_text, cache=cache)
+            is_parser = parser_predicate(
+                candidate,
+                (
+                    (lambda p: _read_walk_source(p, walk_root))
+                    if read_text is _read_source
+                    else read_text
+                ),
+                cache=cache,
+                walk_root=walk_root,
+            )
             if builds_a_parser(walked, is_parser):
                 found.append(candidate)
     return sorted(found)

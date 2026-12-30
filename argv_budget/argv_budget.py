@@ -39,6 +39,8 @@ the ``sys.path.insert`` pattern documented in ``argv_budget.md``.
 
 from __future__ import annotations
 
+import os
+import posixpath
 import subprocess
 from collections.abc import Callable, Sequence
 from pathlib import Path
@@ -50,6 +52,8 @@ CMD_SHIM_ARGV_LIMIT = 8191
 CREATE_PROCESS_ARGV_LIMIT = 32767
 #: Suffixes whose execution is brokered by cmd.exe, and so bound by its tighter limit.
 _SHIM_SUFFIXES: frozenset[str] = frozenset({".cmd", ".bat"})
+#: Basenames that invoke cmd.exe directly, and so are bound by its tighter limit.
+_CMD_EXECUTABLES: frozenset[str] = frozenset({"cmd", "cmd.exe", "%comspec%"})
 #: Default reserve held out of the ceiling for the ``%COMSPEC% /c "..."`` wrapper, whose
 #: exact rendering is not visible from here. Budgeting to the byte would overflow by
 #: however long COMSPEC happens to be. A caller reserving for a wrapper it cannot measure
@@ -67,15 +71,87 @@ def rendered_length(args: Sequence[str]) -> int:
     return len(subprocess.list2cmdline(args))
 
 
-def argv_limit_for(executable: str) -> int:
+def _strip_windows_drive(text: str) -> tuple[str, str]:
+    """Split a leading ``X:`` drive prefix from *text*, lowercasing the drive."""
+    if len(text) >= 2 and text[1] == ":" and text[0].isalpha():
+        return text[:2].lower(), text[2:]
+    return "", text
+
+
+def _normalize_windows_component(component: str) -> str:
+    """Strip NTFS ADS ``:stream`` and Windows trailing dots/spaces; keep ``.`` / ``..``."""
+    if component in (".", ".."):
+        return component
+    return component.split(":", 1)[0].rstrip(" .").lower()
+
+
+def _normalized_basename(executable: str) -> str:
+    """Normalized final filename component of *executable* for shim-suffix checks."""
+    cleaned = executable.strip().strip('"').replace("\\", "/").rstrip("/")
+    if not cleaned:
+        return ""
+    if "/" not in cleaned:
+        _, cleaned = _strip_windows_drive(cleaned)
+    return _normalize_windows_component(cleaned.rsplit("/", 1)[-1])
+
+
+def _normalized_path(raw: str) -> str:
+    """Normalize a Windows executable path for ``%COMSPEC%`` comparison."""
+    text = raw.strip().strip('"').replace("\\", "/")
+    is_unc = False
+    if text[:8].lower() in ("//?/unc/", "//./unc/"):
+        is_unc = True
+        text = text[8:]
+    elif text.startswith(("//?/", "//./")):
+        text = text[4:]
+    elif text.startswith("//"):
+        is_unc = True
+        text = text[2:]
+    prefix, text = ("", text) if is_unc else _strip_windows_drive(text)
+    rooted = text.startswith("/")
+    parts = [
+        norm for part in text.split("/") if (norm := _normalize_windows_component(part))
+    ]
+    joined = "/".join(parts)
+    if is_unc:
+        return "/" + posixpath.normpath("/" + joined)
+    if rooted:
+        return f"{prefix}{posixpath.normpath('/' + joined)}"
+    return f"{prefix}{posixpath.normpath(joined)}"
+
+
+def is_cmd_invoked(executable: str, *, comspec: str | None = None) -> bool:
+    """True when *executable* is a ``.cmd``/``.bat`` shim, ``cmd.exe``, or ``%COMSPEC%``."""
+    base = _normalized_basename(executable)
+    if not base:
+        return False
+    if base in _CMD_EXECUTABLES or any(
+        base.endswith(suffix) for suffix in _SHIM_SUFFIXES
+    ):
+        return True
+    env_comspec = os.environ.get("COMSPEC", "") if comspec is None else comspec
+    if env_comspec:
+        if _normalized_path(executable) == _normalized_path(env_comspec):
+            return True
+        if (
+            "/" not in executable
+            and "\\" not in executable
+            and base == _normalized_basename(env_comspec)
+        ):
+            return True
+    return False
+
+
+def argv_limit_for(executable: str, *, comspec: str | None = None) -> int:
     """The command-line ceiling that binds when running *executable*.
 
-    A ``.CMD``/``.BAT`` shim is executed via ``%COMSPEC% /c``, so cmd.exe parses the line
-    and its 8191-character limit applies; a real executable is launched by CreateProcess
-    directly and gets 32767. Derived from the *resolved* path: a bare name carries no
-    suffix to judge by, so resolve before asking.
+    A ``.CMD``/``.BAT`` shim is executed via ``%COMSPEC% /c`` (and invoking ``cmd``,
+    ``cmd.exe``, ``%COMSPEC%``, or the configured *comspec* runs cmd.exe directly), so
+    cmd.exe parses the line and its 8191-character limit applies; a real executable is
+    launched by CreateProcess directly and gets 32767. Derived from the *resolved* path:
+    a bare name carries no suffix to judge by, so resolve before asking.
     """
-    if Path(executable).suffix.lower() in _SHIM_SUFFIXES:
+    if is_cmd_invoked(executable, comspec=comspec):
         return CMD_SHIM_ARGV_LIMIT
     return CREATE_PROCESS_ARGV_LIMIT
 

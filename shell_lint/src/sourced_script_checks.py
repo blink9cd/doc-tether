@@ -35,7 +35,7 @@ from shell_findings import (
 # A script meant to be `source`d runs IN the operator's own interactive shell, so an
 # `exit` closes their terminal and a `set -e` attaches to their prompt. WHICH files
 # those are is DECLARED, never inferred. Every inferring alternative was measured
-# against this tree's two real sourced scripts and lost: "no shebang" matches neither
+# against real sourced scripts and lost: "no shebang" matches neither
 # (both have one), "is sourced by another file" misses the one a human sources at a
 # prompt, and "has a BASH_SOURCE idiom" both misses one and false-positives on
 # `dirname "${BASH_SOURCE[0]}"` location-independence in EXECUTED scripts. A wrong
@@ -116,9 +116,19 @@ def is_sourced_marker(line: str) -> bool:
     return stripped.startswith(SOURCED_MARKER + ":")
 
 
+def split_lines(text: str) -> list[str]:
+    """Split *text* on LF and CRLF only, ignoring form-feed and Unicode line breaks."""
+    if not text:
+        return []
+    normalized = text.replace("\r\n", "\n")
+    if normalized.endswith("\n"):
+        normalized = normalized[:-1]
+    return normalized.split("\n")
+
+
 def find_sourced_marker(text: str) -> int | None:
     """1-based line number of *text*'s sourced-script marker, or None if unmarked."""
-    for number, line in enumerate(text.splitlines(), start=1):
+    for number, line in enumerate(split_lines(text), start=1):
         if is_sourced_marker(line):
             return number
     return None
@@ -155,6 +165,52 @@ def strip_comment(line: str) -> str:
     return line
 
 
+def advance_string_state(text: str, cursor: int, target: int, stack: list[str]) -> int:
+    """Advance quote/substitution *stack* from *cursor* to *target* in one forward pass.
+
+    Tracks single quotes, double quotes, backticks, ``$( ... )`` command substitutions,
+    and backslash escapes outside single quotes. Returns the resulting cursor index
+    (which exceeds *target* by 1 if a backslash at ``target - 1`` escaped *target*).
+    """
+    index = cursor
+    while index < target:
+        char = text[index]
+        top = stack[-1] if stack else ""
+        if top == "'":
+            if char == "'":
+                stack.pop()
+        elif char == "\\":
+            index += 1  # the next character is escaped, whatever it is
+        elif char == top and char in '"`':
+            stack.pop()
+        elif char == ")" and top == "(":
+            stack.pop()
+        elif text.startswith("$(", index):
+            stack.append("(")
+            index += 1
+        elif char == "(" and (not top or top == "("):
+            stack.append("(")
+        elif char in '"`' or (char == "'" and top != '"'):
+            stack.append(char)
+        index += 1
+    return index
+
+
+def _find_heredoc_delim(code: str) -> str | None:
+    """Return the first unquoted, unescaped heredoc delimiter in *code*, else None."""
+    stack: list[str] = []
+    cursor = 0
+    for opener in _HEREDOC_RE.finditer(code):
+        start = opener.start()
+        cursor = advance_string_state(code, cursor, start, stack)
+        if cursor > start:
+            continue
+        if stack and stack[-1] in ("'", '"'):
+            continue
+        return opener["delim"]
+    return None
+
+
 def iter_code_lines(text: str) -> Iterator[tuple[int, str]]:
     """Yield ``(lineno, code)`` per line: comments stripped, heredoc bodies skipped.
 
@@ -164,30 +220,54 @@ def iter_code_lines(text: str) -> Iterator[tuple[int, str]]:
     conservative, preferring an under-report to reading prose as code.
     """
     pending: str | None = None  # the heredoc terminator being waited for
-    for number, raw in enumerate(text.splitlines(), start=1):
+    for number, raw in enumerate(split_lines(text), start=1):
         if pending is not None:
             if raw.strip() == pending:
                 pending = None
             continue
         code = strip_comment(raw)
-        opener = _HEREDOC_RE.search(code)
-        if opener is not None:
-            pending = opener["delim"]
+        pending = _find_heredoc_delim(code)
         yield number, code
 
 
-def _advance_paren_depth(text: str, start: int, end: int, depth: int) -> int:
-    """Update net unclosed ``(`` count across ``text[start:end]``, floored at 0.
+def _advance_paren_depth(
+    text: str, start: int, end: int, depth: int, stack: list[str]
+) -> tuple[int, int]:
+    """Advance quote/escape *stack* and net unclosed ``(`` count across ``text[start:end]``.
 
-    Floored because a ``case`` arm's ``)`` has no opening ``(``; letting the count
-    go negative would cancel a later real ``(`` and silently hide a finding.
+    Parentheses inside single or double quotes or escaped by a backslash outside single
+    quotes are literal data and do not change *depth*; ``$(`` inside double quotes opens
+    a subshell and increments *depth*. Floored at 0 because a ``case`` arm's ``)`` has no
+    opening ``(``.
     """
-    for char in text[start:end]:
-        if char == "(":
-            depth += 1
-        elif char == ")":
+    index = start
+    while index < end:
+        char = text[index]
+        top = stack[-1] if stack else ""
+        if top == "'":
+            if char == "'":
+                stack.pop()
+        elif char == "\\":
+            index += 1
+        elif char == top and char in '"`':
+            stack.pop()
+        elif char == ")" and top == "(":
+            stack.pop()
             depth = max(0, depth - 1)
-    return depth
+        elif text.startswith("$(", index):
+            stack.append("(")
+            depth += 1
+            index += 1
+        elif char in '"`' or (char == "'" and top != '"'):
+            stack.append(char)
+        elif not top or top == "(":
+            if char == "(":
+                stack.append("(")
+                depth += 1
+            elif char == ")":
+                depth = max(0, depth - 1)
+        index += 1
+    return depth, index
 
 
 def _find_command_uses(
@@ -207,11 +287,11 @@ def _find_command_uses(
     for number, text in lines:
         depth = 0
         cursor = 0
+        stack: list[str] = []
         for match in pattern.finditer(text):
             start = match.start("kw")
-            depth = _advance_paren_depth(text, cursor, start, depth)
-            cursor = start
-            if depth > 0:
+            depth, cursor = _advance_paren_depth(text, cursor, start, depth, stack)
+            if depth > 0 or (stack and stack[-1] in ("'", '"')):
                 continue
             findings.append(
                 Finding(str(path), number, start + 1, SOURCED_SEVERITY, code, message)

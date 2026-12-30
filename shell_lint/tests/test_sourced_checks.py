@@ -61,7 +61,7 @@ class TestSourcedMarker(unittest.TestCase):
 class TestStripComment(unittest.TestCase):
     """Comment stripping is load-bearing, not polish.
 
-    Both real sourced scripts in this tree DOCUMENT the hazards in prose ("never
+    Real sourced scripts DOCUMENT the hazards in prose ("never
     exit", "deliberately NO set -euo pipefail"), so a matcher that reads comments
     reports the disclaimers as the violations they disclaim.
     """
@@ -260,10 +260,17 @@ class TestSourcedGuardCheck(unittest.TestCase):
         body = "me=${(%):-%x}\n"
         self.assertEqual(_scan(body, guard=False), [])
 
+    def test_form_feed_and_line_separator_do_not_shift_line_numbers(self) -> None:
+        text = "#!/bin/bash\n# a\x0cb\u2028c\n# sourced-script\nexit 1\n"
+        findings = shell_lint.scan_sourced_script(Path("s.sh"), text)
+        self.assertEqual(
+            [(f.line, f.code) for f in findings], [(4, "SL001"), (3, "SL003")]
+        )
+
     def test_bash_source_alone_is_not_a_guard(self) -> None:
         """dirname "${BASH_SOURCE[0]}" is location-independence, not a guard.
 
-        Most BASH_SOURCE uses in this repo are exactly that, in EXECUTED scripts --
+        Most BASH_SOURCE uses are exactly that, in executed scripts:
         which is why the guard must be the COMPARISON, never the bare name.
         """
         body = 'D="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"\n'
@@ -279,3 +286,23 @@ class TestSourcedGuardCheck(unittest.TestCase):
         self.assertEqual(
             [(f.line, f.column, f.code) for f in findings], [(2, 1, "SL003")]
         )
+
+    def test_quoted_and_escaped_heredoc_or_paren_cannot_suppress_checks(self) -> None:
+        for body in (
+            'echo "<<EOF"\nexit 1\n',
+            "echo '<<EOF'\nexit 1\n",
+            "echo \\<<EOF\nexit 1\n",
+            'echo "("; exit 1\n',
+            "echo '('; exit 1\n",
+            "echo \\(; exit 1\n",
+            'echo "$(exit 1)"; exit 1\n',
+            'x="$((1 + 2))"; exit 1\n',
+            'echo "$( (true) )"; exit 1\n',
+            "echo `echo hi`; exit 1\n",
+            'echo "a\'b"; exit 1\n',
+        ):
+            with self.subTest(body=body):
+                self.assertEqual(_scan(body), ["SL001"])
+        self.assertEqual(_scan('echo "; exit 1"\n'), [])
+        self.assertEqual(_scan("echo 'a'; (exit 1)\n"), [])
+        self.assertEqual(_scan('echo "$(set -e)"\n'), [])

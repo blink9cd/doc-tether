@@ -110,6 +110,39 @@ class ErrorPathTests(unittest.TestCase):
         _assert_no_raw_controls(self, err)
         self.assertIn("bad\\u202e.md", err)
 
+    def test_a_newline_in_untrusted_error_values_stays_single_line(self) -> None:
+        # A raw newline in a path or exception message must be spelled as \x0a so it
+        # cannot forge a second line on stderr.
+        with mock.patch.object(Path, "is_dir", return_value=False):
+            code, _out, err = _run(["--root", "dir\nforged: line"])
+        self.assertEqual(code, 2)
+        self.assertEqual(
+            err.splitlines(), ["ERROR: --root is not a directory: dir\\x0aforged: line"]
+        )
+
+        with mock.patch.object(Path, "is_dir", side_effect=OSError("bad\nroot")):
+            code, _out, err = _run(["--root", "dir\nforged"])
+        self.assertEqual(code, 2)
+        self.assertEqual(
+            err.splitlines(), ["ERROR: invalid --root dir\\x0aforged: bad\\x0aroot"]
+        )
+
+        code, _out, err = _run(["--files", "missing\nforged.md"])
+        self.assertEqual(code, 2)
+        self.assertEqual(err.splitlines(), ["ERROR: not a file: missing\\x0aforged.md"])
+
+        with mock.patch.object(
+            sut,
+            "lint_markdown",
+            side_effect=sut.UnreadableMarkdown("bad\nfile.md"),
+        ):
+            with tempfile.TemporaryDirectory() as tmp:
+                md = Path(tmp) / "doc.md"
+                md.write_text(_BLOCK, encoding="utf-8", newline="\n")
+                code, _out, err = _run(["--files", str(md)])
+        self.assertEqual(code, 2)
+        self.assertEqual(err.splitlines(), ["ERROR: bad\\x0afile.md"])
+
 
 class ArgumentParserMessageTests(unittest.TestCase):
     """argparse's own usage and error text quotes argv, so it is escaped too."""

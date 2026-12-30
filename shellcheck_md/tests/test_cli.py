@@ -230,9 +230,42 @@ class DefaultShellcheckTests(unittest.TestCase):
             (Path(scripts) / "shellcheck").write_text(
                 "", encoding="utf-8", newline="\n"
             )
+            custom = str(Path(scripts) / "mine")
             self.assertEqual(
-                self._seen_executable(scripts, ["--shellcheck", "mine"]), "mine"
+                self._seen_executable(scripts, ["--shellcheck", custom]), custom
             )
+
+    def test_unresolved_bare_shellcheck_raises_before_spawn_on_win32(self) -> None:
+        """Unresolved bare names must fail closed on win32 without spawning CWD binaries."""
+        with tempfile.TemporaryDirectory() as directory:
+            md_fenced = Path(directory) / "fenced.md"
+            md_fenced.write_text(
+                "```bash\necho hi\n```\n", encoding="utf-8", newline="\n"
+            )
+            md_plain = Path(directory) / "plain.md"
+            md_plain.write_text("# No fences here\n", encoding="utf-8", newline="\n")
+            with (
+                mock.patch.object(sys, "platform", "win32"),
+                mock.patch.dict(os.environ, {"PATH": ""}, clear=False),
+                mock.patch.object(sut, "_run_shellcheck") as fake,
+            ):
+                # No fences still exits 0 without spawning.
+                out, err = io.StringIO(), io.StringIO()
+                with mock.patch("sys.stdout", out), mock.patch("sys.stderr", err):
+                    code_plain = sut.main(
+                        ["--shellcheck", "missing_sc", "--files", str(md_plain)]
+                    )
+                self.assertEqual(code_plain, 0)
+                fake.assert_not_called()
+                # Fenced block raises FileNotFoundError -> exit 2 before spawn.
+                out2, err2 = io.StringIO(), io.StringIO()
+                with mock.patch("sys.stdout", out2), mock.patch("sys.stderr", err2):
+                    code_fenced = sut.main(
+                        ["--shellcheck", "missing_sc", "--files", str(md_fenced)]
+                    )
+                self.assertEqual(code_fenced, 2)
+                self.assertIn("not found on PATH", err2.getvalue())
+                fake.assert_not_called()
 
     def test_the_resolver_names_the_windows_executable(self) -> None:
         with tempfile.TemporaryDirectory() as scripts:
@@ -331,6 +364,32 @@ class ResolveErrorHandlingTests(unittest.TestCase):
         self.assertEqual(code, 2)
         self.assertIn("ERROR:", err.getvalue())
 
+    def test_root_is_dir_oserror_or_valueerror_exits_2_cleanly(self) -> None:
+        for exc in (ValueError("embedded null byte"), OSError("stat failed")):
+            with self.subTest(exc=type(exc).__name__):
+                err = io.StringIO()
+                with (
+                    mock.patch.object(Path, "is_dir", side_effect=exc),
+                    mock.patch("sys.stdout", io.StringIO()),
+                    mock.patch("sys.stderr", err),
+                ):
+                    code = sut.main(["--root", "bad"])
+                self.assertEqual(code, 2)
+                self.assertIn("ERROR:", err.getvalue())
+
+    def test_shellcheck_with_nul_byte_exits_2_cleanly(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            md = Path(directory) / "x.md"
+            md.write_text("```bash\necho hi\n```\n", encoding="utf-8", newline="\n")
+            err = io.StringIO()
+            with (
+                mock.patch("sys.stdout", io.StringIO()),
+                mock.patch("sys.stderr", err),
+            ):
+                code = sut.main(["--shellcheck", "bad\x00sc", "--files", str(md)])
+        self.assertEqual(code, 2)
+        self.assertIn("ERROR:", err.getvalue())
+
     def test_selection_helpers_convert_resolve_errors_to_config_error(self) -> None:
         with mock.patch.object(Path, "resolve", side_effect=RuntimeError("loop")):
             with self.assertRaises(sut.ConfigError):
@@ -339,3 +398,61 @@ class ResolveErrorHandlingTests(unittest.TestCase):
                 sut.discover_markdown_files(Path("."), "**/*.md", [])
             with self.assertRaises(sut.ConfigError):
                 sut.select_named_files([Path("a.md")], [])
+
+
+class DotGatesExclusionTests(unittest.TestCase):
+    """Subdirectory excludes in ``.gates.toml`` apply under ``--root`` and ``--files``."""
+
+    def test_dot_gates_subdir_exclude_honored_under_root_and_files(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            repo = Path(directory)
+            (repo / ".git").mkdir()
+            docs = repo / "docs"
+            gen = docs / "generated"
+            gen.mkdir(parents=True)
+            (docs / ".gates.toml").write_text(
+                '[shellcheck_md]\nexclude = ["generated"]\n',
+                encoding="utf-8",
+                newline="\n",
+            )
+            bad = gen / "bad.md"
+            bad.write_text(
+                "```bash\necho $unquoted\n```\n", encoding="utf-8", newline="\n"
+            )
+            good = docs / "good.md"
+            good.write_text("# clean\n", encoding="utf-8", newline="\n")
+            for argv in (["--root", str(docs)], ["--files", str(bad)]):
+                with self.subTest(argv=argv):
+                    out, err = io.StringIO(), io.StringIO()
+                    with (
+                        mock.patch.object(
+                            sut, "_run_shellcheck", return_value=(0, "")
+                        ) as fake_run,
+                        mock.patch("sys.stdout", out),
+                        mock.patch("sys.stderr", err),
+                    ):
+                        code = sut.main(argv)
+                    self.assertEqual(code, 0, err.getvalue())
+                    fake_run.assert_not_called()
+
+    def test_files_flag_does_not_walk_unrelated_sibling_malformed_dot_gates(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            repo = Path(directory)
+            (repo / ".git").mkdir()
+            docs = repo / "docs"
+            broken = docs / "unrelated_sibling"
+            broken.mkdir(parents=True)
+            (broken / ".gates.toml").write_text(
+                "not = = valid toml\n", encoding="utf-8", newline="\n"
+            )
+            target = docs / "a.md"
+            target.write_text("# clean\n", encoding="utf-8", newline="\n")
+            out, err = io.StringIO(), io.StringIO()
+            with mock.patch("sys.stdout", out), mock.patch("sys.stderr", err):
+                code = sut.main(["--files", str(target)])
+            self.assertEqual(code, 0, err.getvalue())
+            self.assertIn(
+                "Checked 1 Markdown file(s): 0 shellcheck finding(s).", out.getvalue()
+            )

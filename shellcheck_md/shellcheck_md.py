@@ -125,6 +125,7 @@ output_tail = shellcheck_invocation.output_tail
 order_findings = shellcheck_invocation.order_findings
 keep_gathered = shellcheck_invocation.keep_gathered
 resolve_default_shellcheck = shellcheck_invocation.resolve_default_shellcheck
+require_resolved_shellcheck = shellcheck_invocation.require_resolved_shellcheck
 resolve_shellcheck = shellcheck_invocation.resolve_shellcheck
 ScratchWriteError = shellcheck_scratch.ScratchWriteError
 split_at_files = argv_files_split.split_at_files
@@ -168,7 +169,7 @@ def _run_group(
     Returns the findings and, for each batch that exited 2, its output tail. Raises
     :class:`CouldNotRun` for a batch with no verdict (see ``judge_batch``).
     """
-    shellcheck = resolve_shellcheck(shellcheck)
+    shellcheck = require_resolved_shellcheck(shellcheck)
     shellcheck_invocation.reject_cmd_shim_metachars(shellcheck, scripts)
     findings: list[Finding] = []
     partial_tails: list[str] = []
@@ -281,8 +282,8 @@ def _select(args: argparse.Namespace) -> tuple[list[Path], int]:
     read_config_excludes(root)
     candidates = discover_markdown_files(root, args.glob, ())
     # The same per-file exclude rule --files applies, so the two modes mean the same: each
-    # discovered file answers to its own nearest configuring pyproject, not the root's.
-    md_files = select_named_files(candidates, cli_excludes)
+    # discovered file answers to its own layered gate configs, not only the root's.
+    md_files = select_named_files(candidates, cli_excludes, boundary=root)
     return md_files, nothing_examined.hidden_count(
         len(md_files), lambda: len(candidates)
     )
@@ -404,16 +405,14 @@ def _lint_and_report(
     Every way the run can fail to reach a verdict is exit 2 here, never 1 (which means
     findings) and never a traceback.
     """
-    shellcheck: str = resolve_shellcheck(
-        args.shellcheck
-        or resolve_default_shellcheck(
-            _interpreter_scripts_dir(),
-            windows=os.name == "nt",
-            fallback=DEFAULT_SHELLCHECK,
-        )
+    shellcheck: str = args.shellcheck or resolve_default_shellcheck(
+        _interpreter_scripts_dir(),
+        windows=os.name == "nt",
+        fallback=DEFAULT_SHELLCHECK,
     )
     flag = "the named files" if args.files else "--root"
     try:
+        shellcheck = resolve_shellcheck(shellcheck)
         findings = lint_markdown(
             md_files,
             langs=tuple(args.langs) if args.langs else DEFAULT_LANGS,
@@ -421,7 +420,7 @@ def _lint_and_report(
             timeout=args.timeout_seconds,
         )
     except (UnreadableMarkdown, ScratchWriteError) as exc:
-        _print_error(f"ERROR: {exc}")
+        _print_error(f"ERROR: {stdio_utf8.spell_unsafe(str(exc))}")
         return 2
     except IncompleteRun as exc:
         # The findings shellcheck did report are real, so they are printed; the run is
@@ -435,12 +434,11 @@ def _lint_and_report(
             _report(exc.findings, len(md_files), sys.stdout, hidden, flag)
         _print_error(f"ERROR: could-not-run: {exc}")
         return 2
-    except OSError as exc:
-        # A shellcheck that could not be launched is "could not run" (exit 2), never a false
-        # clean or a traceback. Only reached when a bash/sh fence is
-        # present (else shellcheck is never invoked). Which fault it was (absent, an
-        # over-long command line, or not startable at all) is could_not_run_message's
-        # question, because the first two are indistinguishable by class.
+    except (OSError, ValueError) as exc:
+        # A shellcheck that could not be launched or resolved is "could not run" (exit 2),
+        # never a false clean or a traceback. Which fault it was
+        # (absent, an over-long command line, invalid path, or not startable at all) is
+        # could_not_run_message's question, because the first two share a class.
         _print_error(could_not_run_message(exc, shellcheck))
         return 2
     except subprocess.TimeoutExpired:
@@ -470,16 +468,28 @@ def main(argv: Sequence[str] | None = None) -> int:
         sys.stdout.write(shellcheck_init.render_init_scaffold())
         return 0
     argv_files_split.attach_files(parser, args, names)
-    if args.root is not None and not Path(args.root).is_dir():
-        _print_error(f"ERROR: --root is not a directory: {args.root}")
-        return 2
+    if args.root is not None:
+        try:
+            is_dir = Path(args.root).is_dir()
+        except (OSError, ValueError) as exc:
+            root_s = stdio_utf8.spell_unsafe(args.root)
+            _print_error(
+                f"ERROR: invalid --root {root_s}: {stdio_utf8.spell_unsafe(str(exc))}"
+            )
+            return 2
+        if not is_dir:
+            _print_error(
+                f"ERROR: --root is not a directory: {stdio_utf8.spell_unsafe(args.root)}"
+            )
+            return 2
     if missing := markdown_selection.missing_files(args.files):
-        _print_error(f"ERROR: not a file: {', '.join(map(str, missing))}")
+        bad = ", ".join(stdio_utf8.spell_unsafe(str(m)) for m in missing)
+        _print_error(f"ERROR: not a file: {bad}")
         return 2
     try:
         md_files, hidden = _select(args)
     except ConfigError as exc:
-        _print_error(f"ERROR: {exc}")
+        _print_error(f"ERROR: {stdio_utf8.spell_unsafe(str(exc))}")
         return 2
     return _lint_and_report(args, md_files, hidden)
 

@@ -11,8 +11,10 @@ from __future__ import annotations
 import io
 import os
 import shutil
+import stat
 import sys
 import tempfile
+import types
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
@@ -135,6 +137,43 @@ class TestIterShellFiles(unittest.TestCase):
                 self.assertIsNone(shell_lint.read_first_line(root / "hang_fifo"))
             self.assertIsNone(shell_lint.read_first_line(root / "escape_shebang"))
 
+    def test_prunes_directory_junctions_and_reparse_points(self) -> None:
+        """Directory junctions, reparse points, and vanished dirs are pruned."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            kept = root / "kept"
+            junc = root / "junc"
+            rep = root / "rep"
+            for d in (kept, junc, rep):
+                d.mkdir()
+                (d / "a.sh").write_text(
+                    "#!/bin/sh\necho ok\n", encoding="utf-8", newline="\n"
+                )
+            real_lstat = os.lstat
+
+            def fake_lstat(path: object, *args: object, **kwargs: object) -> object:
+                if Path(str(path)) == rep:
+                    return types.SimpleNamespace(
+                        st_mode=stat.S_IFDIR | 0o755, st_file_attributes=0x400
+                    )
+                return real_lstat(path, *args, **kwargs)  # type: ignore[arg-type]
+
+            with (
+                mock.patch.object(
+                    os.path,
+                    "isjunction",
+                    side_effect=lambda p: Path(str(p)) == junc,
+                    create=True,
+                ),
+                mock.patch.object(os, "lstat", side_effect=fake_lstat),
+            ):
+                found = shell_lint.iter_shell_files(root, [])
+            self.assertEqual(found, [kept / "a.sh"])
+            with mock.patch.object(os, "lstat", side_effect=OSError("gone")):
+                self.assertTrue(
+                    shell_lint.shell_discovery._is_dir_link_or_reparse(kept)
+                )
+
 
 class TestDiscoverFiles(unittest.TestCase):
     """discover_files lints an explicit file directly; a directory is walked."""
@@ -197,11 +236,51 @@ class TestReadFirstLine(unittest.TestCase):
             p.write_bytes(b"\xff\xfe\x00\x01")
             self.assertIsNone(shell_lint.read_first_line(p))
 
+    def test_reparse_point_and_swapped_file_return_none(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "s.sh"
+            p.write_text("#!/bin/sh\necho ok\n", encoding="utf-8", newline="\n")
+            reparse = types.SimpleNamespace(
+                st_mode=stat.S_IFREG | 0o644,
+                st_dev=1,
+                st_ino=1,
+                st_file_attributes=0x400,
+            )
+            with mock.patch("os.lstat", return_value=reparse):
+                self.assertIsNone(shell_lint.read_first_line(p))
+            real_lstat = os.lstat(p)
+            swapped = types.SimpleNamespace(
+                st_mode=stat.S_IFREG | 0o644,
+                st_dev=real_lstat.st_dev,
+                st_ino=real_lstat.st_ino + 1,
+            )
+            with mock.patch("os.fstat", return_value=swapped):
+                self.assertIsNone(shell_lint.read_first_line(p))
+            fifo = types.SimpleNamespace(
+                st_mode=stat.S_IFIFO | 0o600,
+                st_dev=real_lstat.st_dev,
+                st_ino=real_lstat.st_ino,
+            )
+            with mock.patch("os.fstat", return_value=fifo):
+                self.assertIsNone(shell_lint.read_first_line(p))
+            zero_ino = types.SimpleNamespace(
+                st_mode=stat.S_IFREG | 0o644,
+                st_dev=1,
+                st_ino=0,
+                st_file_attributes=0,
+            )
+            with (
+                mock.patch.object(os, "O_NOFOLLOW", 0, create=True),
+                mock.patch("os.lstat", return_value=zero_ino),
+                mock.patch("os.fstat", return_value=zero_ino),
+            ):
+                self.assertIsNone(shell_lint.read_first_line(p))
+
 
 class VenvPruneTest(unittest.TestCase):
     """A virtualenv is pruned by its PEP 405 marker, not by its name.
 
-    Named ".engtoolkit-venv" deliberately: the tool's name set only ever knew ".venv",
+    Named ".tool-env" deliberately: the tool's name set only ever knew ".venv",
     so this cannot pass by name alone. The 100% branch-coverage gate does NOT force
     this test -- coverage.py records arcs between blocks, not short-circuits inside a
     boolean expression, so the marker clause is invisible to it. This is the
@@ -214,7 +293,7 @@ class VenvPruneTest(unittest.TestCase):
             (root / "x.sh").write_text(
                 "#!/bin/sh\necho hi\n", encoding="utf-8", newline=""
             )
-            venv = root / ".engtoolkit-venv"
+            venv = root / ".tool-env"
             venv.mkdir()
             (venv / "pyvenv.cfg").write_text("", encoding="utf-8", newline="")
             (venv / "x.sh").write_text(
@@ -224,9 +303,8 @@ class VenvPruneTest(unittest.TestCase):
         self.assertEqual([p.name for p in found], ["x.sh"])
 
 
-# A host without git on PATH runs the rest of this module and skips these: shell_lint ships
-# inside built kits, so git's absence has to read as an environment fact rather than as a
-# red tool gate. Same guard the tree's other live-git suites wear.
+# A host without git on PATH runs the rest of this module and skips these, so git's
+# absence reads as an environment fact rather than a test failure.
 @unittest.skipUnless(shutil.which("git"), "git is not on PATH")
 class TestIgnoredFiles(unittest.TestCase):
     """A VCS-ignored script is not linted, unless --include-ignored says to lint it.
@@ -309,6 +387,24 @@ class TestIgnoredFiles(unittest.TestCase):
         self.assertEqual(set(), handed)
         self.assertIn("Checked 0 file(s)", text)
         self.assertNotIn("NOTHING EXAMINED", text)
+
+    def test_unreadable_file_warning_escapes_control_characters(self) -> None:
+        """read_bytes_capped must escape control/bidi chars in warning logs."""
+        fake_logger = mock.MagicMock()
+        hostile = Path("bad_\x1b[31m\u202e.sh")
+        with mock.patch("os.lstat", side_effect=OSError("err\x1b[32m\u202e")):
+            result = shell_lint.shell_discovery.read_bytes_capped(
+                hostile, 64, fake_logger
+            )
+        self.assertIsNone(result)
+        fake_logger.warning.assert_called_once()
+        args = fake_logger.warning.call_args.args
+        self.assertNotIn("\x1b", args[1])
+        self.assertNotIn("\u202e", args[1])
+        self.assertNotIn("\x1b", args[2])
+        self.assertNotIn("\u202e", args[2])
+        self.assertIn("\\x1b[31m\\u202e", args[1])
+        self.assertIn("\\x1b[32m\\u202e", args[2])
 
 
 class NestedCheckoutPruneTest(unittest.TestCase):

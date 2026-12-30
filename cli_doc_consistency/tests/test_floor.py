@@ -40,8 +40,10 @@ class ImportsAndFloorTest(unittest.TestCase):
             import tomllib
             from a.b import c
             from . import rel
+            from .tomllib import fake
             def f():
                 import zoneinfo
+                from .tomli import fake_backport
             """
         )
         hard, every = mod.collect_imports(tree)
@@ -49,6 +51,7 @@ class ImportsAndFloorTest(unittest.TestCase):
         self.assertIn("a", hard)
         self.assertNotIn("zoneinfo", hard)  # nested import is not a hard floor
         self.assertIn("zoneinfo", every)
+        self.assertNotIn("tomli", every)  # relative import must not count as backport
 
     def test_implied_floor_tomllib(self) -> None:
         self.assertEqual(mod.implied_floor({"tomllib"}, {"tomllib"}), (3, 11))
@@ -202,6 +205,12 @@ class CheckFloorTest(unittest.TestCase):
     def test_stated_floors_raw_lines(self) -> None:
         claims = mod.stated_floors("line one 3.9+\nline two\n3.13+ here\n")
         self.assertEqual([(c[0], c[1]) for c in claims], [(1, (3, 9)), (3, (3, 13))])
+
+    def test_stated_floors_ignores_overlong_minor_version(self) -> None:
+        # >4,300-digit minor versions must not trigger int_max_str_digits ValueError.
+        huge = "3." + ("9" * 4301) + "+"
+        line = f"Requires {huge} or 3.11+."
+        self.assertEqual(mod.stated_floors(f"{line}\n"), [(1, (3, 11), line)])
 
 
 class ResolvedParserFloorWiringTest(unittest.TestCase):

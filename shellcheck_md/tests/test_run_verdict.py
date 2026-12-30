@@ -84,6 +84,13 @@ class ExitStatusContractTests(unittest.TestCase):
         self.assertEqual(out, "")
         self.assertIn("exited 0", err)
 
+    def test_status_0_with_unexpected_output_is_could_not_run(self) -> None:
+        code, out, err = _run_main(_replying(0, finding=False, extra="[]\n"))
+        self.assertEqual(code, 2)
+        self.assertEqual(out, "")
+        self.assertIn("exited 0", err)
+        self.assertIn("[]", err)
+
     def test_status_2_prints_its_findings_and_exits_2(self) -> None:
         code, out, err = _run_main(
             _replying(2, finding=True, extra="x.sh: openBinaryFile: denied\n")

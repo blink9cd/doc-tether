@@ -2,8 +2,9 @@
 
 ``--doc`` names the doc to check in place of the sibling ``<name>.md``. ``--run-help`` and
 ``--check-positionals`` each turn on one behavior that is off by default for a stranger's
-tree: executing the target to read its live defaults, and the named-options policy. Each
-opt-in has a flag and a ``[tool.cli_doc_consistency]`` key, and either one turns it on; a key
+tree: executing the target to read its live defaults, and the named-options policy.
+``check_positionals`` can be enabled by flag or config key, while ``run_help = true`` in
+config is validated as a boolean and never enables execution without ``--run-help``. A key
 that is not a boolean stops the run, because a typo there must not silently switch a check
 off.
 """
@@ -212,7 +213,8 @@ class MainSwitchesTest(unittest.TestCase):
         self.assertIn("--count", sibling_out)
 
     def test_no_run_help_beats_the_config(self) -> None:
-        # The scanned tree's own pyproject asks for execution; --no-run-help refuses.
+        # run_help = true in config never enables execution without --run-help, and
+        # --no-run-help explicitly refuses execution as well.
         root = self._tool_dir("[tool.cli_doc_consistency]\nrun_help = true\n")
         with mock.patch.object(mod, "_render_help") as render:
             code, out, _e = self._run(["--path", str(root), "--no-run-help"])

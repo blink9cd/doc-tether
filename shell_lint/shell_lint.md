@@ -35,7 +35,7 @@ python shell_lint.py --path <file|dir> [--exclude PATH ...] [--include-ignored]
 | `--exclude <path>` | no (repeatable) | none | A file/dir to skip while walking. Ignored when `--path` is itself a file (an explicitly-named file is always linted). |
 | `--include-ignored` | no | off | Lint VCS-ignored scripts too, restoring the pre-policy walk. See [VCS-ignored files](#vcs-ignored-files-are-not-part-of-the-deliverable). |
 | `--shellcheck <name>` | no | `shellcheck` | The `shellcheck` executable: a name on `PATH` or a full path. |
-| `--timeout-seconds <seconds>` | no | `300.0` | Wall-clock bound on **each** `shellcheck` call; exceeding it is exit `2` (could-not-run), never a clean result. A set too wide for the OS command line is split, so a run may take this per batch. |
+| `--timeout-seconds <seconds>` | no | `300.0` | Wall-clock bound on **each** `shellcheck` call; exceeding it is exit `2` (could-not-run), never a clean result. Every script is a call of its own, so a run may take this per script. |
 | `--json` | no | off | Emit findings as a JSON array instead of the text report. |
 
 When walking a directory, a file is linted if its suffix is `.sh`/`.bash` **or** its first line is
@@ -45,33 +45,73 @@ a shell shebang (`#!/bin/sh`, `#!/usr/bin/env bash`, …). Default dirs (`.git`,
 Exit codes: `0` clean · `1` findings reported · `2` usage error (missing/non-existent `--path`)
 or `shellcheck` could not be run (not found, outlasted `--timeout-seconds`, or the OS refused
 its command line). Exit `2` also covers invalid `--path`/`--exclude`, untrusted
-`pyproject.toml`, exceeding the 2 GiB memory limit, and `CouldNotRun` conditions
+gate config, exceeding the 2 GiB memory limit, and `CouldNotRun` conditions
 (such as `SHELLCHECK_OPTS` set in the environment, status/output disagreement, or `cmd.exe`
 metacharacters with a `.cmd`/`.bat` shim).
 
 The bound sits on the `shellcheck` call itself, because an outer deadline can only fire
 *between* calls and never interrupts the one already in flight. `shellcheck` is a fast
-native binary (a tree-wide run is seconds), so the default is headroom for a cold
+native binary (most scripts take well under a second), so the default is headroom for a cold
 filesystem rather than a tight SLA, so a wedged `shellcheck` is named by this tool rather
 than hanging indefinitely or being killed generically from outside.
 
-### The discovered set is split to fit the command line
+### Every script gets a call of its own
 
-Every discovered path goes on `shellcheck`'s command line, and a command line has a hard
-ceiling: 32,767 characters, or 8,191 when what is launched is a `.CMD`/`.BAT` shim, since
-`CreateProcess` wraps one as `%COMSPEC% /c "<argv>"` and cmd.exe parses the result. So the
-set is batched by [`argv_budget`](../argv_budget/argv_budget.md), which measures the argv
-as the subprocess layer will actually render it and never drops a path it cannot fit.
+`shellcheck` reads a sourced file again, in full, at each place a script sources it, and
+analyzes the whole expansion as one program. So a script's memory cost is set by what it
+sources, not by its size. Measured with `shellcheck` 0.11.0 on a folder of 76 scripts:
 
-This matters mostly for what it prevents being *misreported*. Windows refuses an over-long
-command line with `WinError 206`, which CPython raises as `FileNotFoundError`, the same
-class, and the same `errno`, as a `shellcheck` that is genuinely absent. If you ever see the
-exit-2 message naming a command line that was too long, `shellcheck` is installed and fine:
-report it rather than reinstalling anything. The reverse wording (`not found on PATH`) means
-what it says.
+| Call | Peak memory |
+| --- | --- |
+| the 28 KB driver script alone, sources not read | 102 MiB |
+| the same script alone, its 28 sources read | 1,970 MiB |
+| all 76 scripts in one call | 2,017 to 2,040 MiB |
+| the 75 others in one call | 848 MiB |
 
-The exposure grows with the **root** the tool is pointed at, not only the file count: a deep
-path inflates every entry on the line at once.
+The memory is one script's, not a sum over the inputs, but the scripts sharing a call still
+added up to 70 MiB, enough to reach the 2,048 MiB bound on some runs. No size budget can say
+which scripts may share a call, because size does not predict cost. One call per script puts
+each peak at that script's own cost, the least it can be without losing a finding, and lets
+the exit-`2` message name the script that passed the bound. The extra process starts are
+cheap: 204 scripts took about 37 seconds, against 31 in one call.
+
+A script that comes near the bound by itself is not helped by any split. Its cost falls when
+helpers stop sourcing each other's copies (cutting the nested sources of the script above took
+it to 1,172 MiB), or when it is broken up.
+
+### Sourced files are read, from the script's own folder
+
+The call carries `--external-sources` (`-x`). Without it, `shellcheck` reads a sourced file
+only when that file is also named on the command line, so a script's findings would depend on
+its neighbors there: a variable only a sourced helper reads is `SC2034` alone and clean beside
+the helper. With it, a script reports the same findings alone, in a folder, or in the whole
+tree. Findings *inside* a sourced file are still reported only when that file is itself linted,
+and a source that does not exist is still `SC1091`.
+
+The exception is a `.shellcheckrc` that says `external-sources=false`. That directive overrides
+the flag, so for the scripts it governs no sourced file is read and each one is `SC1091`. The
+findings still do not depend on the neighbors, since every script is alone in its call.
+
+Each call runs in the script's own folder. `shellcheck` looks for a relative source in its
+working directory first, and only then along `source-path`, so a call left in the launch
+directory could read a same-named file there: a run started beside another project's `lib.sh`
+hid a finding, even with `source-path=SCRIPTDIR` in the script. Run from the script's folder, a
+relative `source` line or `source=` directive means the same file wherever the tool is started,
+with or without `source-path=SCRIPTDIR`. Keep that directive all the same: an editor or a bare
+`shellcheck` still needs it. A relative `source` line *inside* a sourced file is looked up from
+the folder of the script being linted, not from the sourced file's own, unless the directives
+say otherwise.
+
+### A command line that is too long
+
+Windows refuses an over-long command line with `WinError 206`, which CPython raises as
+`FileNotFoundError`: the same class, and the same `errno`, as a `shellcheck` that is genuinely
+absent. With one path per call this takes an extreme path. If the exit-2 message names a
+command line that was too long, `shellcheck` is installed and fine: shorten the path. The
+reverse wording (`not found on PATH`) means what it says.
+
+A script's folder that is deleted during the run stops the call the same way, because the call
+runs in that folder. The exit-2 message then names the folder: run the tool again.
 
 ## Sourced-script safety (`SL001`–`SL003`)
 
@@ -96,8 +136,8 @@ labeled (`# sourced-script: venv provisioning`). A marker-free file is **not exa
 marker-free tree is a clean self-skip.
 
 That is deliberate, and it is the part most likely to be "improved" later by someone who thinks
-the marker is busywork. It is not: every inferring alternative was **measured** against the two
-real sourced scripts in this repo, and each one lost.
+the marker is busywork. It is not: every inferring alternative was **measured** against two
+real sourced scripts, and each one lost.
 
 | Candidate predicate | Finds | How it fails |
 | --- | --- | --- |
@@ -229,19 +269,25 @@ either: that is `vcs_ignored`'s own rule, and it keeps a staged tree checkable.
 
 ## Configuration
 
-Standing excludes live in a `[tool.shell_lint]` table in the nearest `pyproject.toml` above
-`--path`. The `exclude` key is a list of strings (paths relative to the `pyproject.toml`
-directory); they are resolved and unioned with any `--exclude` flags passed on the command line.
-No table or no key means no standing excludes. A malformed `pyproject.toml` (invalid TOML,
-non-list `exclude`, non-string entry) is exit 2: config that cannot be trusted must stop the
-gate, not silently shrink it.
+Standing excludes are read across layered gate config (`config/gates/<stage>.toml`,
+ancestor `pyproject.toml` files carrying `[tool.shell_lint]`, and `.gates.toml` files
+carrying `[shell_lint]`), falling back to the nearest `pyproject.toml` above `--path` when
+no layered gate config defines the table. The `exclude` key is a list of strings (paths
+relative to that config file's directory); they are resolved, merged across layers, and
+unioned with any `--exclude` flags passed on the command line. No table or no key means no
+standing excludes. A malformed config file (invalid TOML, non-list `exclude`, non-string
+entry) is exit 2: config that cannot be trusted must stop the gate, not silently shrink it.
 
 ### `.shellcheckrc` trust boundary
 
 `shellcheck` itself walks up from each linted file for a `.shellcheckrc` file. Directives in
-an untrusted repository's `.shellcheckrc` (such as `disable=...` or `external-sources=true`)
-affect what `shellcheck` reads and reports, so only lint trees whose `.shellcheckrc` you
-trust (or inspect `.shellcheckrc` files before gating an untrusted checkout).
+an untrusted repository's `.shellcheckrc` (such as `disable=...`) affect what `shellcheck`
+reports, so only lint trees whose `.shellcheckrc` you trust (or inspect `.shellcheckrc` files
+before gating an untrusted checkout).
+
+A script's `source` lines also choose files for `shellcheck` to read, inside the tree or out
+of it, because the call follows sources. It parses such a file and never runs it, and the time
+and memory bounds hold for whatever a script names.
 
 ## When the excludes hide everything: `NOTHING EXAMINED`
 
@@ -264,7 +310,7 @@ NOTHING EXAMINED: all 3 candidate file(s) under --path were pruned by the exclud
 The verdict deliberately stays `PASS`: every standing exclusion is intentional, so failing
 on one would break a whole-tree sweep (exit status `0`). The wording and the when-to-speak rule are not this
 tool's own: they come from the shared `nothing_examined` library, so every
-discovery-based gate says this identically. See `nothing_examined.md` for the rationale.
+discovery-based gate says this identically. See `../nothing_examined/nothing_examined.md` for the rationale.
 
 ## Example
 

@@ -11,8 +11,8 @@ something this tool fixes or hides).
 
 There are three finding sources:
 
-* **shellcheck** (``SCxxxx``) -- ``shellcheck --format=gcc`` over the discovered
-  set, split across as many invocations as the OS command-line ceiling requires.
+* **shellcheck** (``SCxxxx``) -- ``shellcheck --format=gcc`` over each discovered
+  script in a call of its own, following the files it sources.
 * **sourced-script safety** (``SL001``-``SL003``) -- this tool's own checks, for a
   script that must be ``source``d rather than executed and therefore runs IN the
   operator's interactive shell. They apply only to a file carrying an explicit
@@ -28,6 +28,7 @@ The entry point assumes a ``shellcheck`` executable is reachable, on PATH or via
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import json
 import logging
 import os
@@ -46,7 +47,7 @@ import stdio_utf8  # noqa: E402 - import follows the sys.path bootstrap above
 
 # bounded_run is the shared bounded-capture run seam, resolved the same way: a
 # capturing subprocess.run with a timeout does NOT bound a child that spawns its own
-# children, because the kill reaches only the direct child (see RL005).
+# children, because the kill reaches only the direct child.
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "bounded_run"))
 
 import bounded_run  # noqa: E402 - import follows the sys.path bootstrap above
@@ -62,12 +63,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "pyproject_confi
 # vcs_ignored owns the one question "what does the VCS ignore at or under this target?",
 # answered by asking git rather than parsing .gitignore. Same sibling resolution again.
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "vcs_ignored"))
-# argv_budget owns the command-line ceilings, the list2cmdline measurement and the
-# splitter -- so the budget is derived per run from what is actually being launched,
-# rather than hardcoded here. Resolved the same sibling way.
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "argv_budget"))
 
-import argv_budget  # noqa: E402 - import follows the sys.path bootstrap above
 import nothing_examined  # noqa: E402 - import follows the sys.path bootstrap above
 import pyproject_config  # noqa: E402 - import follows the sys.path bootstrap above
 import vcs_ignored  # noqa: E402 - import follows the sys.path bootstrap above
@@ -120,27 +116,29 @@ MKTEMP_SEVERITY = mktemp_check.MKTEMP_SEVERITY
 find_bare_mktemp = mktemp_check.find_bare_mktemp
 is_bare_mktemp = mktemp_check.is_bare_mktemp
 
+FOLLOW_SOURCES_FLAG = shellcheck_argv.FOLLOW_SOURCES_FLAG
 GCC_FORMAT_FLAG = shellcheck_argv.GCC_FORMAT_FLAG
 MEMORY_LIMIT_BYTES = shellcheck_argv.MEMORY_LIMIT_BYTES
 WINERROR_COMMAND_LINE_TOO_LONG = shellcheck_argv.WINERROR_COMMAND_LINE_TOO_LONG
 CouldNotRun = shellcheck_argv.CouldNotRun
+absolute_executable = shellcheck_argv.absolute_executable
 build_shellcheck_args = shellcheck_argv.build_shellcheck_args
-chunk_shell_paths = shellcheck_argv.chunk_shell_paths
 combine_output = shellcheck_argv.combine_output
 could_not_run_message = shellcheck_argv.could_not_run_message
+is_cmd_invoked_executable = shellcheck_argv.is_cmd_invoked_executable
 judge_batch = shellcheck_argv.judge_batch
 memory_limit_for = shellcheck_argv.memory_limit_for
 reject_cmd_shim_metachars = shellcheck_argv.reject_cmd_shim_metachars
+require_resolved_shellcheck = shellcheck_argv.require_resolved_shellcheck
 resolve_shellcheck = shellcheck_argv.resolve_shellcheck
 
 LOGGER = logging.getLogger(__name__)
 
 DEFAULT_SHELLCHECK = "shellcheck"
-# Per-INVOCATION wall-clock bound, and a discovered set past the argv ceiling is SPLIT
-# across several invocations -- so a whole run may take a multiple of this, one bound per
-# batch. shellcheck is a fast native binary -- a tree-wide run is seconds -- so this is
-# roughly two orders of magnitude of headroom, sized for a cold filesystem or an unusually
-# large set rather than as a tight SLA. Even several batches of it stay well under
+# Per-INVOCATION wall-clock bound: each script is an invocation of its own, so a whole run
+# may take a multiple of this. shellcheck is a fast native binary -- most scripts take well
+# under a second -- so this is headroom for a cold filesystem or a script that sources many
+# files, not a tight SLA. The first expiry ends the run, and one bound stays well under
 # any outer runner's stage timeout, so a WEDGED shellcheck surfaces as this tool's own
 # exit 2, naming shellcheck, instead of being killed generically from outside.
 # An outer deadline cannot substitute: it only fires between calls, never inside
@@ -168,12 +166,12 @@ def read_config_excludes(
     is_file: pyproject_config.IsFileFn = pyproject_config.default_is_file,
     read_text: pyproject_config.ReadTextFn = pyproject_config.default_read_text,
 ) -> tuple[Path, ...]:
-    """Resolved ``[tool.shell_lint] exclude`` paths from the nearest pyproject above *start*.
+    """Resolved ``shell_lint`` ``exclude`` paths across layered gate configs above *start*.
 
     The walk, the parse, the list-of-strings validation and the
-    resolve-against-the-pyproject's-own-directory rule belong to ``pyproject_config``;
+    resolve-against-each-config's-own-directory rule belong to ``pyproject_config``;
     what is left here is which table and key this gate reads, and that the result is an
-    ordered tuple. No pyproject / no table / no key -> ``()``; a malformed file or a
+    ordered tuple. No config / no table / no key -> ``()``; a malformed file or a
     non-list / non-string value raises :class:`ConfigError`.
 
     The seams carry defaults rather than being required, because callers borrow this
@@ -197,14 +195,20 @@ def _run_shellcheck(  # pragma: no cover - real subprocess seam, faked in tests
 ) -> tuple[int, str]:
     """Run shellcheck in gcc format over *paths*; return (returncode, combined output).
 
-    *paths* is ONE batch (see :func:`chunk_shell_paths`), and *timeout* bounds this
-    invocation alone. Also enforces a memory limit on macOS, Linux, and Windows. Raises
-    FileNotFoundError when the executable cannot be found (or WinError 206 on Windows),
-    ``subprocess.TimeoutExpired``, ``bounded_run.MemoryLimitExceeded``, or
+    The call runs in the first script's folder, because shellcheck looks for a relative
+    source in its own working directory before any ``source-path``: left there, the launch
+    directory would choose the file. The paths go absolute, and so does their output.
+
+    *timeout* bounds this invocation alone. Also enforces a memory limit on macOS, Linux,
+    and Windows. Raises FileNotFoundError when the executable cannot be found (or WinError
+    206 on Windows), ``subprocess.TimeoutExpired``, ``bounded_run.MemoryLimitExceeded``, or
     ``bounded_run.MemoryWatchFailed``. The caller maps all of them to exit 2.
     """
     completed = bounded_run.run_bounded(
-        build_shellcheck_args(shellcheck, paths),
+        build_shellcheck_args(
+            absolute_executable(shellcheck), [path.absolute() for path in paths]
+        ),
+        cwd=paths[0].absolute().parent,
         timeout=timeout,
         memory_limit=memory_limit_for(sys.platform),
     )
@@ -246,25 +250,48 @@ def format_findings(
     return "\n".join(lines)
 
 
+def _lint_one(shellcheck: str, path: Path, timeout: float) -> list[Finding]:
+    """The findings of one shellcheck call on *path* alone, each under *path* as given.
+
+    Raises :class:`CouldNotRun`, naming *path*, when the call hits its memory bound, and
+    naming its folder when that is gone: the start then fails as for an absent executable.
+    """
+    try:
+        returncode, output = _run_shellcheck(shellcheck, [path], timeout)
+    except (FileNotFoundError, NotADirectoryError) as exc:
+        if path.parent.is_dir():
+            raise
+        raise CouldNotRun(shellcheck_argv.vanished_folder_message(path.parent)) from exc
+    except (bounded_run.MemoryLimitExceeded, bounded_run.MemoryWatchFailed) as exc:
+        watched = isinstance(exc, bounded_run.MemoryLimitExceeded)
+        message = shellcheck_argv.memory_message(path, exc.limit, watched=watched)
+        raise CouldNotRun(message) from exc
+    findings = [
+        dataclasses.replace(finding, path=str(path))
+        for line in sourced_script_checks.split_lines(output)
+        if (finding := parse_shellcheck_line(line)) is not None
+    ]
+    judge_batch(returncode, output, len(findings))
+    return findings
+
+
 def lint_paths(
     paths: Sequence[Path],
     *,
     shellcheck: str = DEFAULT_SHELLCHECK,
     timeout: float = DEFAULT_TIMEOUT_SECONDS,
 ) -> list[Finding]:
-    """Run shellcheck over *paths* and return every parsed Finding.
+    """Run shellcheck over each of *paths* and return every parsed Finding.
 
-    The set is split across as many shellcheck invocations as the argv ceiling requires
-    (:func:`chunk_shell_paths`), and *timeout* applies to EACH of them rather than to the
-    whole run. Findings from every batch are accumulated, so a finding reported by a later
-    invocation is not lost.
+    Each script gets a call of its own, bounded by *timeout*. A script's memory cost is set by
+    the files it sources, so its size cannot say which others could safely share its call.
 
     Returns an empty list (without invoking shellcheck) when *paths* is empty.
     A missing shellcheck executable raises FileNotFoundError to the caller, and a
     shellcheck that outlasts *timeout* raises ``subprocess.TimeoutExpired`` -- both
     are could-not-run conditions the caller reports as exit 2. A timeout therefore
-    abandons the remaining batches: a wedged backend is an environment fault the next
-    batch would only reproduce, at the cost of another full bound each.
+    abandons the remaining scripts: a wedged backend is an environment fault the next
+    call would only reproduce, at the cost of another full bound each.
     """
     if not paths:
         return []
@@ -273,24 +300,11 @@ def lint_paths(
             "SHELLCHECK_OPTS is set in the environment; unset it so shellcheck "
             "options and rule suppressions cannot be overridden silently"
         )
-    shellcheck = resolve_shellcheck(shellcheck)
+    shellcheck = require_resolved_shellcheck(shellcheck)
     reject_cmd_shim_metachars(shellcheck, paths)
-    findings: list[Finding] = []
-    for batch in chunk_shell_paths(
-        paths, shellcheck=shellcheck, limit=argv_budget.argv_limit_for(shellcheck)
-    ):
-        returncode, output = _run_shellcheck(shellcheck, batch, timeout)
-        # Parsed per batch rather than over one concatenated blob: an output not ending in
-        # a newline would otherwise weld its last line onto the next batch's first, and
-        # the welded line then matches no pattern, losing BOTH findings.
-        batch_findings = [
-            finding
-            for line in output.splitlines()
-            if (finding := parse_shellcheck_line(line)) is not None
-        ]
-        judge_batch(returncode, output, len(batch_findings))
-        findings.extend(batch_findings)
-    return findings
+    return [
+        finding for path in paths for finding in _lint_one(shellcheck, path, timeout)
+    ]
 
 
 def read_text_capped(path: Path) -> str | None:
@@ -333,7 +347,9 @@ def scan_bare_mktemp(paths: Sequence[Path]) -> list[Finding]:
             continue
         findings.extend(
             Finding(str(path), line, 1, MKTEMP_SEVERITY, CHECK_BARE_MKTEMP, message)
-            for line, message in find_bare_mktemp(text.splitlines())
+            for line, message in find_bare_mktemp(
+                sourced_script_checks.split_lines(text)
+            )
         )
     return findings
 
@@ -381,11 +397,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--timeout-seconds",
-        type=float,
+        type=shellcheck_argv.positive_finite_float,
         default=DEFAULT_TIMEOUT_SECONDS,
         help=(
-            "Wall-clock bound on EACH shellcheck call; a set past the argv ceiling is "
-            "split, so a run may take this per batch. Exceeding it is exit 2, not clean."
+            "Wall-clock bound on EACH shellcheck call; every script is a call of "
+            "its own, so a run may take this per script. Exceeding it is exit 2, not clean."
         ),
     )
     parser.add_argument(
@@ -421,7 +437,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         config_excludes = read_config_excludes(path)
     except ConfigError as exc:
-        _print_error(f"ERROR: {exc}")
+        _print_error(f"ERROR: {stdio_utf8.spell_unsafe(str(exc))}")
         return 2
     # The VCS ignore set is the authoritative statement of "not part of the deliverable".
     # It enters through the exclude channel this gate already has, so nothing about
@@ -442,16 +458,15 @@ def main(argv: Sequence[str] | None = None) -> int:
     hidden = nothing_examined.hidden_count(
         len(files), lambda: len(discover_files(path, list(ignored)))
     )
-    resolved_shellcheck = resolve_shellcheck(args.shellcheck)
     try:
         findings = lint_paths(
-            files, shellcheck=resolved_shellcheck, timeout=args.timeout_seconds
+            files, shellcheck=args.shellcheck, timeout=args.timeout_seconds
         )
     except FileNotFoundError as exc:
         # An absent executable and an argv the OS refused are the same class with the same
         # errno; could_not_run_message asks winerror, because naming the wrong one sends a
         # reader to reinstall a backend that is present and working.
-        _print_error(could_not_run_message(exc, resolved_shellcheck))
+        _print_error(could_not_run_message(exc, args.shellcheck))
         return 2
     except subprocess.TimeoutExpired:
         # Same exit-2 could-not-run channel as a missing executable: shellcheck never
@@ -461,20 +476,13 @@ def main(argv: Sequence[str] | None = None) -> int:
             "killed; it never finished linting, so this is a could-not-run"
         )
         return 2
-    except bounded_run.MemoryLimitExceeded as exc:
-        _print_error(
-            f"ERROR: shellcheck passed its memory bound of {exc.limit} bytes and was "
-            "killed; it reached no verdict, so this is a could-not-run"
-        )
-        return 2
-    except bounded_run.MemoryWatchFailed as exc:
-        _print_error(
-            f"ERROR: shellcheck was killed because its memory bound of {exc.limit} bytes "
-            "could not be watched; it reached no verdict, so this is a could-not-run"
-        )
-        return 2
     except CouldNotRun as exc:
         _print_error(f"ERROR: {exc}")
+        return 2
+    except (OSError, ValueError) as exc:
+        _print_error(
+            f"ERROR: could not run shellcheck executable {args.shellcheck!r}: {exc}"
+        )
         return 2
     # Native finding sources: sourced-script checks (SL001-SL003, marker-gated) and
     # bare-mktemp checks (SL004, every discovered script). Sorting at the merge point

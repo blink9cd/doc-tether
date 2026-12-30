@@ -8,10 +8,10 @@ as a directory, so a generic module name would collide in a process importing tw
 
 Two inputs reach a run. ``--root`` discovers files by glob, pruning caches, VCS trees,
 virtualenvs, and other checkouts below the root. Files named on the command line, as a
-pre-commit hook passes its staged files, are taken as named. Both answer to the same two exclude sources: ``--exclude`` and the
-``[tool.shellcheck_md] exclude`` list in the nearest ``pyproject.toml`` holding that table,
-for each file. It also finds the ShellCheck rc file nearest each Markdown file, which the
-run copies beside the scripts lifted from it.
+pre-commit hook passes its staged files, are taken as named. Both answer to the same two
+exclude sources: ``--exclude`` and the ``shellcheck_md`` ``exclude`` lists across layered
+gate configs above each file. It also finds the ShellCheck rc file nearest each Markdown
+file, which the run copies beside the scripts lifted from it.
 
 Entry point assumptions
 -----------------------
@@ -27,7 +27,7 @@ import errno
 import os
 import stat
 from collections.abc import Sequence
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 
 import nested_checkout
 import pyproject_config
@@ -38,6 +38,8 @@ _CONFIG_TABLE = "shellcheck_md"  # the pyproject [tool.<name>] table this tool r
 
 # Cap Markdown file reads (16 MiB) so a pathological file cannot exhaust memory.
 MAX_MARKDOWN_BYTES = 16 << 20
+# Windows FILE_ATTRIBUTE_REPARSE_POINT (0x400): junctions, symlinks, mount points.
+_REPARSE_POINT = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
 
 # The rc-file names ShellCheck itself searches a script's directory and its parents for,
 # in the order it tries them within one directory (its manual, "RC FILES"; the undotted
@@ -59,13 +61,15 @@ class UnreadableMarkdown(Exception):
     """A Markdown file could not be read as UTF-8 text: an exit-2 condition, never 1."""
 
 
-def _is_sticky_world_writable(directory: Path) -> bool:
-    """True when *directory* is sticky and world-writable (such as ``/tmp``)."""
+def _is_world_writable(directory: Path) -> bool:
+    """True on POSIX when *directory* is world-writable (such as ``/tmp``)."""
+    if os.name != "posix":
+        return False
     try:
         mode = os.stat(directory).st_mode
     except OSError:  # pragma: no cover - stat failed on ancestor directory
         return False
-    return bool(mode & stat.S_ISVTX) and bool(mode & stat.S_IWOTH)
+    return bool(mode & stat.S_IWOTH)
 
 
 def resolve_path(path: Path) -> Path:
@@ -79,7 +83,7 @@ def resolve_path(path: Path) -> Path:
 
 
 def _bounded_ancestors(start: Path, *, stop: Path | None = None) -> tuple[Path, ...]:
-    """Ancestors from *start* upward, bounded by *stop*, repo root, or sticky ``/tmp``."""
+    """Ancestors from *start* upward, bounded by *stop*, repo root, or world-writable dirs."""
     here = resolve_path(start)
     ceiling = resolve_path(stop) if stop is not None else None
     full: tuple[Path, ...] = (here, *here.parents)
@@ -87,7 +91,7 @@ def _bounded_ancestors(start: Path, *, stop: Path | None = None) -> tuple[Path, 
         return full[: full.index(ceiling) + 1]
     bounded: list[Path] = []
     for directory in full:
-        if directory != here and _is_sticky_world_writable(directory):
+        if _is_world_writable(directory):
             break
         bounded.append(directory)
         if nested_checkout.is_nested_checkout(directory):
@@ -95,25 +99,36 @@ def _bounded_ancestors(start: Path, *, stop: Path | None = None) -> tuple[Path, 
     return tuple(bounded)
 
 
-def read_config_excludes(start: Path, *, stop: Path | None = None) -> tuple[Path, ...]:
+def read_config_excludes(
+    start: Path,
+    *,
+    stop: Path | None = None,
+    walk_down: bool = True,
+    strip_covering_excludes: bool = True,
+    strip_covering_for: Path | None = None,
+) -> tuple[Path, ...]:
     """Resolved ``shellcheck_md`` ``exclude`` paths across layered gate configs.
 
     Walks *start* and its ancestors (bounded by *stop*, the enclosing repository root, or
-    before a sticky world-writable directory), plus descendant ``.gates.toml`` files,
-    reading ``config/gates/shellcheck_md.toml``, legacy ``pyproject.toml``
-    ``[tool.shellcheck_md]``, and ``.gates.toml`` ``[shellcheck_md]`` via
-    ``pyproject_config.read_gate_path_lists``. A malformed file, a non-table
+    before a world-writable directory), plus descendant ``.gates.toml`` files when
+    *walk_down* is true, reading ``config/gates/shellcheck_md.toml``, legacy
+    ``pyproject.toml`` ``[tool.shellcheck_md]``, and ``.gates.toml`` ``[shellcheck_md]``
+    via ``pyproject_config.read_gate_path_lists``. A malformed file, a non-table
     ``[tool]``, ``[tool.shellcheck_md]``, or ``[shellcheck_md]``, or a non-list /
     non-string ``exclude`` raises :class:`ConfigError` without disclosing absolute
     directory paths.
     """
     ancestors = _bounded_ancestors(start, stop=stop)
+    if not ancestors:
+        return ()
     lists = pyproject_config.read_gate_path_lists(
         _CONFIG_TABLE,
         ancestors[0],
         keys=("exclude",),
         stop=ancestors[-1],
-        walk_down=True,
+        walk_down=walk_down,
+        strip_covering_excludes=strip_covering_excludes,
+        strip_covering_for=strip_covering_for,
         is_file=pyproject_config.default_is_file,
         read_text=pyproject_config.default_read_text,
     )
@@ -141,17 +156,24 @@ def _under_pruned_dir(path: Path, root: Path) -> bool:
 
 
 def validate_glob(pattern: str) -> None:
-    """Reject absolute, NUL-containing, or ``..``-traversing ``--glob`` patterns."""
+    """Reject absolute, drive-prefixed, NUL-containing, or ``..``-traversing ``--glob`` patterns."""
     if (
         not pattern
         or "\x00" in pattern
         or pattern.startswith(("/", "\\"))
         or Path(pattern).is_absolute()
+        or bool(PureWindowsPath(pattern).anchor)
+        or bool(PureWindowsPath(pattern).drive)
         or ".." in Path(pattern.replace("\\", "/")).parts
     ):
         raise ConfigError(
             f"invalid --glob pattern (must be relative without '..'): {pattern}"
         )
+
+
+def _is_reparse_point(info: os.stat_result) -> bool:
+    """True when *info* carries Windows' ``FILE_ATTRIBUTE_REPARSE_POINT`` flag."""
+    return bool(getattr(info, "st_file_attributes", 0) & _REPARSE_POINT)
 
 
 def _is_confined_regular_file(path: Path, root_resolved: Path) -> bool:
@@ -160,7 +182,7 @@ def _is_confined_regular_file(path: Path, root_resolved: Path) -> bool:
         info = os.lstat(path)
     except OSError:  # pragma: no cover - entry vanished mid-glob
         return False
-    if not stat.S_ISREG(info.st_mode):
+    if not stat.S_ISREG(info.st_mode) or _is_reparse_point(info):
         return False
     try:
         return path.resolve().is_relative_to(root_resolved)
@@ -198,7 +220,7 @@ def _is_regular_file(path: Path) -> bool:
         info = os.lstat(path)
     except (OSError, ValueError):
         return False
-    return stat.S_ISREG(info.st_mode)
+    return stat.S_ISREG(info.st_mode) and not _is_reparse_point(info)
 
 
 def missing_files(files: Sequence[Path]) -> list[Path]:
@@ -211,8 +233,33 @@ def missing_files(files: Sequence[Path]) -> list[Path]:
     return [path for path in files if not _is_regular_file(path)]
 
 
+def _excludes_for_dir(
+    directory: Path,
+    *,
+    stop: Path | None,
+    boundary_dir: Path | None,
+) -> tuple[Path, ...]:
+    """Config excludes binding files in *directory*, honoring *boundary_dir* when set."""
+    resolved_dir = resolve_path(directory)
+    if boundary_dir is not None and resolved_dir.is_relative_to(boundary_dir):
+        return read_config_excludes(
+            resolved_dir,
+            stop=stop,
+            walk_down=False,
+            strip_covering_excludes=True,
+            strip_covering_for=boundary_dir,
+        )
+    return read_config_excludes(
+        directory, stop=stop, walk_down=False, strip_covering_excludes=False
+    )
+
+
 def select_named_files(
-    files: Sequence[Path], cli_excludes: Sequence[Path], *, stop: Path | None = None
+    files: Sequence[Path],
+    cli_excludes: Sequence[Path],
+    *,
+    stop: Path | None = None,
+    boundary: Path | None = None,
 ) -> list[Path]:
     """The *files* that no exclude binds, sorted and each listed once.
 
@@ -220,13 +267,18 @@ def select_named_files(
     the two modes apply excludes identically. No prune by directory name or virtualenv
     applies here: a named file is one the caller chose, and discovery has already pruned.
     The excludes still bind, as ruff's ``--force-exclude`` does for a pre-commit hook. Each
-    file's standing excludes come from the nearest ``pyproject.toml`` configuring this tool
-    (:func:`read_config_excludes`), since files can sit under different projects; each directory's answer is read once per call. A file
+    file's standing excludes come from the layered gate configs above it
+    (:func:`read_config_excludes`), since files can sit under different projects; each
+    directory's answer is read once per call. When *boundary* is given (the ``--root``
+    directory), strict-ancestor ``.gates.toml`` excludes that cover *boundary* are dropped
+    so targeting a nested unit directly is not silenced by its parent's exclude list, while
+    narrower excludes and excludes declared at or below *boundary* still bind. A file
     listed twice (under two spellings, too) is kept once, under the spelling given
     first, because that is the one the caller will look for in the report. *stop* bounds
     the walk, as in :func:`read_config_excludes`. Raises :class:`ConfigError` for config it
     cannot trust.
     """
+    boundary_dir = resolve_path(boundary) if boundary is not None else None
     config_by_dir: dict[Path, tuple[Path, ...]] = {}
     kept: dict[Path, Path] = {}
     for path in files:
@@ -234,7 +286,11 @@ def select_named_files(
         if resolved in kept:
             continue
         if path.parent not in config_by_dir:
-            config_by_dir[path.parent] = read_config_excludes(path.parent, stop=stop)
+            config_by_dir[path.parent] = _excludes_for_dir(
+                path.parent,
+                stop=stop,
+                boundary_dir=boundary_dir,
+            )
         if not should_exclude(path, [*config_by_dir[path.parent], *cli_excludes]):
             kept[resolved] = path
     return sorted(kept.values())
@@ -244,7 +300,7 @@ def nearest_rcfile(start: Path, *, stop: Path | None = None) -> Path | None:
     """The ShellCheck rc file ShellCheck itself would find for a script in *start*.
 
     Walks *start* and each parent bounded by *stop*, the enclosing repository root, or
-    before a sticky world-writable directory, trying :data:`RCFILE_NAMES` in order in
+    before a world-writable directory, trying :data:`RCFILE_NAMES` in order in
     each directory, and returns the first regular file found. ``None`` means the project
     has none, and then ShellCheck's own fallback (the user's home and XDG config)
     applies.
@@ -252,7 +308,11 @@ def nearest_rcfile(start: Path, *, stop: Path | None = None) -> Path | None:
     for directory in _bounded_ancestors(start, stop=stop):
         for name in RCFILE_NAMES:
             candidate = directory / name
-            if candidate.is_file():
+            try:
+                info = os.lstat(candidate)
+            except OSError:
+                continue
+            if stat.S_ISREG(info.st_mode) or stat.S_ISLNK(info.st_mode):
                 return candidate
     return None
 
@@ -260,16 +320,31 @@ def nearest_rcfile(start: Path, *, stop: Path | None = None) -> Path | None:
 def _read_markdown_capped(md: Path) -> str:
     """Read regular file *md* as UTF-8 up to :data:`MAX_MARKDOWN_BYTES`, no symlink follow."""
     info = os.lstat(md)
-    if stat.S_ISLNK(info.st_mode):
-        raise OSError(errno.ELOOP, "symbolic link refused", str(md))
+    if stat.S_ISLNK(info.st_mode) or _is_reparse_point(info):
+        raise OSError(errno.ELOOP, "symbolic link or reparse point refused", str(md))
     if not stat.S_ISREG(info.st_mode):
         raise OSError(errno.EINVAL, "not a regular file", str(md))
-    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_BINARY", 0)
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_NOCTTY", 0)
+    )
     fd = os.open(md, flags)
     try:
-        if not stat.S_ISREG(os.fstat(fd).st_mode):  # pragma: no cover - TOCTOU race
+        finfo = os.fstat(fd)
+        if not stat.S_ISREG(finfo.st_mode):
             raise OSError(errno.EINVAL, "not a regular file", str(md))
-    except BaseException:  # pragma: no cover - TOCTOU race cleanup
+        if not getattr(os, "O_NOFOLLOW", 0) and not (info.st_ino and finfo.st_ino):
+            raise OSError(
+                errno.ELOOP,
+                "cannot verify file identity without O_NOFOLLOW",
+                str(md),
+            )
+        if (finfo.st_dev, finfo.st_ino) != (info.st_dev, info.st_ino):
+            raise OSError(errno.ELOOP, "file changed between lstat and open", str(md))
+    except BaseException:
         os.close(fd)
         raise
     with os.fdopen(fd, "rb") as handle:

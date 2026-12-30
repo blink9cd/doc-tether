@@ -40,7 +40,12 @@ from typing import Final
 # with SL001/SL002 on what "code" and "used as a command" mean. _find_command_uses is NOT
 # reused: it skips any match inside a same-line subshell (right for `exit`, which only
 # leaves that subshell) -- and `$(mktemp -d)` is exactly where almost every use lives.
-from sourced_script_checks import _COMMAND_START, iter_code_lines
+from sourced_script_checks import (
+    _COMMAND_START,
+    advance_string_state as _advance_string_state,
+    iter_code_lines,
+    split_lines,
+)
 
 CHECK_BARE_MKTEMP: Final = "SL004"
 
@@ -69,35 +74,6 @@ _PUNCTUATION: Final = frozenset("();<>|&")
 _REDIRECT: Final = frozenset("<>")
 
 
-def _advance_string_state(text: str, cursor: int, target: int, stack: list[str]) -> int:
-    """Advance quote/substitution *stack* from *cursor* to *target* in one forward pass.
-
-    ``echo "run; mktemp"`` holds the word as data, while ``"$(mktemp -d)"`` runs it: the
-    ``$(`` opens a fresh command context even inside double quotes. Backslash escapes
-    are honored outside single quotes, as in :func:`strip_comment`.
-    """
-    index = cursor
-    while index < target:
-        char = text[index]
-        top = stack[-1] if stack else ""
-        if top == "'":
-            if char == "'":
-                stack.pop()
-        elif char == "\\":
-            index += 1  # the next character is escaped, whatever it is
-        elif char == top and char in '"`':
-            stack.pop()
-        elif char == ")" and top == "(":
-            stack.pop()
-        elif text.startswith("$(", index):
-            stack.append("(")
-            index += 1
-        elif char in '"`' or (char == "'" and top != '"'):
-            stack.append(char)
-        index += 1
-    return index
-
-
 def _argument_words(rest: str) -> list[str] | None:
     """The words of the simple command in *rest*, or None when they cannot be read.
 
@@ -116,7 +92,11 @@ def _argument_words(rest: str) -> list[str] | None:
         # read as an unclosed one.
         for token in lexer:
             if set(token) <= _PUNCTUATION:
-                if set(token) <= _REDIRECT and words and words[-1].isdigit():
+                if (
+                    any(ch in _REDIRECT for ch in token)
+                    and words
+                    and words[-1].isdigit()
+                ):
                     words.pop()
                 return words
             words.append(token)
@@ -182,17 +162,16 @@ def _bare_uses_on_line(code: str) -> int:
 
 
 def _split_pieces(lines: Sequence[str]) -> tuple[list[str], list[int]]:
-    """Each input line cut where ``str.splitlines`` cuts it, and the line each piece came from.
+    """Each input line cut on LF/CRLF only, and the line each piece came from.
 
-    ``iter_code_lines`` splits with ``str.splitlines``, which also breaks at a form feed,
-    U+2028 and the like, while a caller may split on newlines alone (shellcheck_md does).
-    Re-joining such lines and splitting again would number every later line too high, so
-    the pieces are made here and each keeps its caller's 1-based line number.
+    ``iter_code_lines`` splits on LF and CRLF only, so any line element that happens to
+    embed a newline (for example from a property test) is split the same way while
+    preserving each piece's 1-based origin line number.
     """
     pieces: list[str] = []
     origins: list[int] = []
     for number, line in enumerate(lines, start=1):
-        for piece in line.splitlines() or [""]:
+        for piece in split_lines(line) or [""]:
             pieces.append(piece)
             origins.append(number)
     return pieces, origins

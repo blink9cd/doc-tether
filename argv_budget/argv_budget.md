@@ -9,7 +9,7 @@ ceiling derived from what is actually being launched, not assumed.
 A gate that discovers a file set hands it to its backend on the command line, and a
 command line has a hard ceiling. Every such tool reaches it sooner or later, and one that
 grows its own splitter each time ends up with several that disagree. This library is the
-one splitter they share; `shellcheck_md` is its caller here.
+one splitter they share; `shellcheck_md` and `shell_lint` are its callers here.
 
 Reaching the ceiling would be a small problem if it announced itself. It does not:
 
@@ -73,17 +73,19 @@ caller needing a different reserve says so.
 | Function | Returns |
 | --- | --- |
 | `rendered_length(args)` | Width of *args* as one command line, its quoting included |
-| `argv_limit_for(executable)` | The ceiling that binds for *executable*: 8,191 or 32,767 |
+| `is_cmd_invoked(executable, *, comspec=None)` | `True` when *executable* is a `.cmd`/`.bat` shim, `cmd.exe`, or `%COMSPEC%` |
+| `argv_limit_for(executable, *, comspec=None)` | The ceiling that binds for *executable*: 8,191 or 32,767 |
 | `batch_paths(paths, *, prefix_chars, limit, headroom, render)` | *paths* split into batches whose argv fits `limit - headroom - prefix_chars` |
 
 | Constant | Value | Meaning |
 | --- | --- | --- |
-| `CMD_SHIM_ARGV_LIMIT` | 8191 | cmd.exe's ceiling, for a `.CMD`/`.BAT` shim |
+| `CMD_SHIM_ARGV_LIMIT` | 8191 | cmd.exe's ceiling, for a `.CMD`/`.BAT` shim or `cmd`/`cmd.exe`/`%COMSPEC%` |
 | `CREATE_PROCESS_ARGV_LIMIT` | 32767 | CreateProcess's ceiling, for a real executable |
 | `DEFAULT_HEADROOM` | 512 | Reserve for the `%COMSPEC% /c` wrapper |
 
-Every function is pure: no filesystem access, no subprocess, no knowledge of any
-particular gate.
+No filesystem access, no subprocess, and no knowledge of any particular gate;
+`is_cmd_invoked` and `argv_limit_for` read `COMSPEC` from `os.environ` only when
+`comspec` is omitted.
 
 Two behaviors are contracts rather than incidental:
 

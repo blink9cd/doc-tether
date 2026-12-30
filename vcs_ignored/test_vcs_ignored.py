@@ -30,7 +30,7 @@ import bounded_run  # noqa: E402 - import follows the sys.path bootstrap above
 
 def _git(repo: Path, *args: str) -> None:
     """Run one git command in *repo*, failing the test loudly if git itself fails."""
-    # bounded_run, not a capturing subprocess.run with a timeout (RL005): on expiry that
+    # bounded_run, not a capturing subprocess.run with a timeout: on expiry that
     # shape kills only the direct child, then blocks re-reading pipes a grandchild still
     # holds. run_bounded takes no check=, so check_returncode supplies the same
     # raise-on-failure -- a git that fails here is a broken fixture, not a test outcome.
@@ -41,8 +41,8 @@ def _git(repo: Path, *args: str) -> None:
 
 
 # A host without git on PATH skips these and still runs the seam-injected class below,
-# which needs no git: this library ships inside built kits, so an absent git must read
-# as an environment fact rather than as a red gate on code that is fine.
+# which needs no git, so git's absence reads as an environment fact rather than a test
+# failure.
 @unittest.skipUnless(shutil.which("git"), "git is not on PATH")
 class RealRepoTest(unittest.TestCase):
     """The answer against a real git work tree."""
@@ -214,43 +214,56 @@ class RealRepoTest(unittest.TestCase):
                 (vcs_ignored.GIT_ABSENT_CODE, b""),
             )
 
-    def test_resolve_git_bin_excludes_cwd_on_windows(self) -> None:
+    def test_resolve_git_bin_excludes_cwd_and_relative_entries_on_windows(self) -> None:
         with (
             mock.patch.object(vcs_ignored.sys, "platform", "linux"),
             mock.patch("vcs_ignored.shutil.which", return_value="/usr/bin/git"),
         ):
             self.assertEqual(vcs_ignored._resolve_git_bin(), "/usr/bin/git")
+        # Empty PATH or no matching absolute entry returns None on Windows.
         with (
             mock.patch.object(vcs_ignored.sys, "platform", "win32"),
-            mock.patch("vcs_ignored.shutil.which", return_value=None),
+            mock.patch.dict("os.environ", {"PATH": ""}, clear=True),
         ):
             self.assertIsNone(vcs_ignored._resolve_git_bin())
-        with (
-            mock.patch.object(vcs_ignored.sys, "platform", "win32"),
-            mock.patch("vcs_ignored.Path.cwd", return_value=self.repo),
-            mock.patch.dict("os.environ", {"PATH": "/opt/bin"}, clear=True),
-            mock.patch(
-                "vcs_ignored.shutil.which", return_value=str(self.repo / "git.exe")
-            ),
-        ):
-            self.assertIsNone(vcs_ignored._resolve_git_bin())
-        with (
-            mock.patch.object(vcs_ignored.sys, "platform", "win32"),
-            mock.patch("vcs_ignored.Path.cwd", return_value=self.repo),
-            mock.patch.dict("os.environ", {"PATH": str(self.repo)}, clear=True),
-            mock.patch(
-                "vcs_ignored.shutil.which", return_value=str(self.repo / "git.exe")
-            ),
-        ):
-            self.assertEqual(vcs_ignored._resolve_git_bin(), str(self.repo / "git.exe"))
-        outside = "/opt/bin/git.exe"
-        with (
-            mock.patch.object(vcs_ignored.sys, "platform", "win32"),
-            mock.patch("vcs_ignored.Path.cwd", return_value=self.repo),
-            mock.patch.dict("os.environ", {"PATH": "/opt/bin"}, clear=True),
-            mock.patch("vcs_ignored.shutil.which", return_value=outside),
-        ):
-            self.assertEqual(vcs_ignored._resolve_git_bin(), outside)
+        # Relative PATH entries ('.', '.\\', 'sub') with real sub/git.EXE are skipped.
+        sub = self.repo / "sub"
+        sub.mkdir()
+        (sub / "git.EXE").write_text("", encoding="utf-8", newline="")
+        (self.repo / "git.EXE").write_text("", encoding="utf-8", newline="")
+        abs_bin = self.repo / "abs_bin"
+        abs_bin.mkdir()
+        real_git = abs_bin / "git.EXE"
+        real_git.write_text("", encoding="utf-8", newline="")
+        prev_cwd = Path.cwd()
+        try:
+            vcs_ignored.os.chdir(self.repo)
+            with (
+                mock.patch.object(vcs_ignored.sys, "platform", "win32"),
+                mock.patch.dict(
+                    "os.environ",
+                    {"PATH": '.; ".\\"; sub; ', "PATHEXT": ";.EXE;"},
+                    clear=True,
+                ),
+            ):
+                self.assertIsNone(vcs_ignored._resolve_git_bin())
+            # Quoted absolute PATH entry after relative entries is accepted.
+            empty_abs = self.repo / "empty_bin"
+            empty_abs.mkdir()
+            with (
+                mock.patch.object(vcs_ignored.sys, "platform", "win32"),
+                mock.patch.dict(
+                    "os.environ",
+                    {
+                        "PATH": f'sub; "{empty_abs}"; "{abs_bin}"',
+                        "PATHEXT": ".COM;.EXE",
+                    },
+                    clear=True,
+                ),
+            ):
+                self.assertEqual(vcs_ignored._resolve_git_bin(), str(real_git))
+        finally:
+            vcs_ignored.os.chdir(prev_cwd)
 
 
 class SeamFailureTest(unittest.TestCase):
@@ -338,6 +351,77 @@ class SeamFailureTest(unittest.TestCase):
                 vcs_ignored.ignored_entries(self.target, run_git=hostile),
                 (self.target / "good",),
             )
+
+    def test_resolve_symlink_loop_fails_open(self) -> None:
+        """RuntimeError('symlink loop') in Path.resolve() drops entries or fails open."""
+        orig_resolve = Path.resolve
+
+        # 1. Single entry resolve failure in _safe_ignored_path drops only that entry.
+        def fail_on_loop_entry(self_path: Path, strict: bool = False) -> Path:
+            if self_path.name == "loopy":
+                raise RuntimeError("symlink loop")
+            return orig_resolve(self_path, strict=strict)
+
+        def emit_loopy(args: list[str], cwd: Path, timeout: float) -> tuple[int, bytes]:
+            if args[0] == "rev-parse":
+                return 0, str(self.target).encode("utf-8") + b"\n"
+            return 0, b"loopy\x00good\x00"
+
+        with mock.patch.object(Path, "resolve", fail_on_loop_entry):
+            self.assertEqual(
+                vcs_ignored.ignored_entries(self.target, run_git=emit_loopy),
+                (self.target / "good",),
+            )
+
+        # 2. Toplevel resolve failure makes _enumerate return None -> ignored_entries ().
+        with mock.patch.object(
+            Path, "resolve", side_effect=RuntimeError("symlink loop")
+        ):
+            self.assertIsNone(
+                vcs_ignored._enumerate(self.target, run_git=emit_loopy, timeout=5.0)
+            )
+            self.assertEqual(
+                vcs_ignored.ignored_entries(self.target, run_git=emit_loopy), ()
+            )
+
+        # 3. Target resolve failure after _enumerate succeeds fails open to ().
+        sub = self.target / "sub"
+        sub.mkdir()
+
+        def fail_on_sub(self_path: Path, strict: bool = False) -> Path:
+            if self_path == sub:
+                raise RuntimeError("symlink loop")
+            return orig_resolve(self_path, strict=strict)
+
+        with mock.patch.object(Path, "resolve", fail_on_sub):
+            self.assertEqual(vcs_ignored.ignored_entries(sub, run_git=emit_loopy), ())
+
+    def test_nul_path_in_is_dir_fails_open(self) -> None:
+        self.assertEqual(vcs_ignored.ignored_entries(Path("bad\x00path")), ())
+
+    def test_permission_error_in_is_dir_fails_open(self) -> None:
+        with mock.patch.object(Path, "is_dir", side_effect=PermissionError("denied")):
+            self.assertEqual(vcs_ignored.ignored_entries(self.target), ())
+
+    def test_permission_error_in_is_symlink_drops_only_that_entry(self) -> None:
+        top = self.target.resolve()
+
+        def emit_two(args: list[str], cwd: Path, timeout: float) -> tuple[int, bytes]:
+            del cwd, timeout
+            if args[:2] == ["rev-parse", "--show-toplevel"]:
+                return (0, str(top).encode("utf-8") + b"\n")
+            return (0, b"unreadable/file\x00kept.txt\x00")
+
+        orig_lstat = Path.lstat
+
+        def fail_on_unreadable(self_path: Path) -> object:
+            if self_path.name == "file":
+                raise PermissionError("denied")
+            return orig_lstat(self_path)
+
+        with mock.patch.object(Path, "lstat", fail_on_unreadable):
+            got = vcs_ignored.ignored_entries(self.target, run_git=emit_two)
+        self.assertEqual(got, (top / "kept.txt",))
 
 
 if __name__ == "__main__":

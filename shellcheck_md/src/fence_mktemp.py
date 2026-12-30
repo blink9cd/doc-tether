@@ -6,8 +6,8 @@ module rather than copied, so a script and a Markdown recipe are judged by one r
 is this tool's own is only the mapping: a body line of a block becomes a Markdown line and
 column, by the same remap shellcheck's findings take.
 
-The rule matters most here: most of the tree's bare ``mktemp`` calls sit in Markdown
-recipes that a session runs by hand, where a scripts-only rule would never look.
+The rule matters most here: many bare ``mktemp`` calls sit in Markdown recipes that a
+reader runs by hand, where a scripts-only rule would never look.
 
 Entry point assumptions
 -----------------------
